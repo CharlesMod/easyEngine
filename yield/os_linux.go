@@ -272,6 +272,15 @@ func (o *linuxOS) Openers(skip func(pid int) bool) map[int]string {
 	return out
 }
 
+// AppID reads the steam_appid.txt next to the process's executable ("" when there is none).
+func (o *linuxOS) AppID(pid int) string {
+	exe, err := os.Readlink(filepath.Join(o.root, strconv.Itoa(pid), "exe"))
+	if err != nil || exe == "" {
+		return ""
+	}
+	return readAppID(os.ReadFile, filepath.Dir(strings.TrimSuffix(exe, " (deleted)")))
+}
+
 func (o *linuxOS) name(pid int) string {
 	b, _ := os.ReadFile(filepath.Join(o.root, strconv.Itoa(pid), "comm"))
 	return strings.TrimSpace(string(b))

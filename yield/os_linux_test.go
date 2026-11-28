@@ -14,6 +14,7 @@ type fakePID struct {
 	comm    string
 	stat    string
 	fds     []string
+	exe     string
 }
 
 func buildProc(t *testing.T, procs map[int]fakePID) string {
@@ -40,6 +41,11 @@ func buildProc(t *testing.T, procs map[int]fakePID) string {
 		write("cmdline", cmd)
 		write("comm", p.comm+"\n")
 		write("stat", p.stat)
+		if p.exe != "" {
+			if err := os.Symlink(p.exe, filepath.Join(d, "exe")); err != nil {
+				t.Fatal(err)
+			}
+		}
 		for i, target := range p.fds {
 			if err := os.Symlink(target, filepath.Join(d, "fd", strconv.Itoa(i))); err != nil {
 				t.Fatal(err)
@@ -264,5 +270,28 @@ func TestLinuxAdapterNodes(t *testing.T) {
 	o.Adapter("0000:99:00.0") // unknown: every node again
 	if got := o.Openers(nil); len(got) != 4 {
 		t.Fatalf("unknown adapter: got %v", got)
+	}
+}
+
+func TestLinuxAppIDFromTheExecutablesFolder(t *testing.T) {
+	game := t.TempDir()
+	if err := os.WriteFile(filepath.Join(game, "steam_appid.txt"), []byte("294100\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bad := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bad, "steam_appid.txt"), []byte("not an id"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	root := buildProc(t, map[int]fakePID{
+		10: {comm: "hostgame", stat: "10 (hostgame) S 1", exe: filepath.Join(game, "hostgame")},
+		11: {comm: "other", stat: "11 (other) S 1", exe: filepath.Join(t.TempDir(), "other")},
+		12: {comm: "odd", stat: "12 (odd) S 1", exe: filepath.Join(bad, "odd")},
+		13: {comm: "noexe", stat: "13 (noexe) S 1"},
+	})
+	o := newLinuxOS(root, "")
+	for pid, want := range map[int]string{10: "294100", 11: "", 12: "", 13: "", 99: ""} {
+		if got := o.AppID(pid); got != want {
+			t.Errorf("AppID(%d) = %q, want %q", pid, got, want)
+		}
 	}
 }

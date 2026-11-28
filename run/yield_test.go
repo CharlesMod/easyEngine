@@ -25,6 +25,7 @@ type fakeYieldOS struct {
 	launches []yield.Launch
 	openers  map[int]string
 	procs    []gpusense.Process // memory on adapter 0, not ours
+	appIDs   map[int]string     // steam_appid.txt beside a pid's executable
 	flash    *gpusense.Process  // seen by exactly one memory read
 
 	flashSeen  chan struct{} // closed when the flash was read
@@ -98,8 +99,11 @@ func (f *fakeYieldOS) Openers(skip func(int) bool) map[int]string {
 	return out
 }
 func (f *fakeYieldOS) Under(pid, anc int) bool { return false }
-func (f *fakeYieldOS) Adapter(string)          {}
-func (f *fakeYieldOS) Close()                  {}
+
+// AppID is read under Openers, which holds f.mu: appIDs is set before the supervisor starts and never changes.
+func (f *fakeYieldOS) AppID(pid int) string { return f.appIDs[pid] }
+func (f *fakeYieldOS) Adapter(string)       {}
+func (f *fakeYieldOS) Close()               {}
 
 func (f *fakeYieldOS) Watch() yield.Words {
 	f.watchers.Add(1)
@@ -347,6 +351,25 @@ func TestYieldGameReturnsDuringGrace(t *testing.T) {
 	if d := time.Since(last); d < 800*time.Millisecond {
 		t.Fatalf("grace not restarted: resumed %s after the game left", d)
 	}
+}
+
+func TestYieldIgnoresSupportedGameStartedDirectly(t *testing.T) {
+	testkit.SkipWindows(t)
+	e := testkit.New(t)
+	f := newFakeYieldOS()
+	f.appIDs = map[int]string{4300: "294", 4301: "999"}
+	s := yieldSup(t, e, f, nil)
+	settled(t, s, f)
+	// the supported game, no launcher around it, takes memory; the control after it is another game
+	f.setProcs(gpusense.Process{PID: 4300, Name: "hostgame", Adapter: 0, DedicatedMiB: 1400},
+		gpusense.Process{PID: 4301, Name: "othergame", Adapter: 0, DedicatedMiB: 1000})
+	testkit.WaitPhase(t, s, "yielded", 15*time.Second)
+	y := s.Status().Yield
+	if y == nil || strings.Contains(y.Reason, "hostgame") || !strings.Contains(y.Reason, "othergame") {
+		t.Fatalf("yield %+v", y)
+	}
+	f.setProcs(gpusense.Process{PID: 4300, Name: "hostgame", Adapter: 0, DedicatedMiB: 1400})
+	testkit.WaitPhase(t, s, "ready", 15*time.Second)
 }
 
 func TestYieldToNewMemoryThenBesideAndAgainOnGrowth(t *testing.T) {

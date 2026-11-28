@@ -62,3 +62,27 @@ func ParseRegistryVDF(b []byte) string {
 	}
 	return ""
 }
+
+// AppIDer is the optional OS piece that names the Steam app a process belongs to, from the
+// steam_appid.txt beside its executable, so a game started outside its launcher is still known.
+type AppIDer interface {
+	AppID(pid int) string
+}
+
+// readAppID reads the steam_appid.txt in dir: its digits, or "" when it is missing or not an id.
+func readAppID(read func(string) ([]byte, error), dir string) string {
+	b, err := read(dir + "/steam_appid.txt")
+	if err != nil {
+		return ""
+	}
+	id := strings.TrimSpace(string(b))
+	if id == "" || len(id) > 12 {
+		return ""
+	}
+	for _, c := range id {
+		if c < '0' || c > '9' {
+			return ""
+		}
+	}
+	return id
+}

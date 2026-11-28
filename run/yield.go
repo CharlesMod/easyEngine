@@ -129,8 +129,19 @@ func (s *Supervisor) yieldExcluded(o yield.OS, except []yield.Launch) func(pid i
 	for _, n := range append(append([]string{}, builtinIgnore...), y.Ignore...) {
 		ignore[normName(n)] = true
 	}
+	ids := map[string]bool{}
+	for _, id := range y.Except {
+		if id = strings.TrimSpace(id); id != "" {
+			ids[id] = true
+		}
+	}
+	ai, _ := o.(yield.AppIDer)
 	return func(pid int, name string) bool {
 		if fixed[pid] || (name != "" && ignore[normName(name)]) || o.Under(pid, self) {
+			return true
+		}
+		// a supported game started directly, with no launcher around it
+		if ai != nil && len(ids) > 0 && pid > 0 && ids[ai.AppID(pid)] {
 			return true
 		}
 		for _, l := range except {

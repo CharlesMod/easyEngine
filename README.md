@@ -1,22 +1,24 @@
 # easyEngine
 
-A one-click local LLM engine for game mods.
+A local LLM engine for game mods that sets itself up in one click.
 
-A mod ships one small binary, `easy-engine`. When the game starts, the mod launches it. The engine:
+A mod ships one small program, `easy-engine`, and launches it when the game starts. The engine:
 
-- **Sets itself up.** It reads the machine's GPU, VRAM, RAM and disk, recommends a model that fits,
-  and downloads it together with a pinned llama.cpp build (resumable, sha256-checked). There is a
-  setup page in the browser, and the same API can drive a setup window inside the game.
-- **Runs the model.** Stock `llama-server` as a child process, with a context balancer that picks
-  slots, context per slot and expert offload from measured free VRAM, leaves room for the game,
-  shrinks when the game needs memory and grows back when idle.
-- **Runs the mod's agent** (a Python wheel the mod names in its profile) in its own environment.
-- **Goes away with the game.** When the game exits or crashes, everything stops.
+- **Sets itself up.** It reads the machine's GPU, video memory, RAM and disk, recommends a model that fits,
+  and downloads it along with a pinned llama.cpp build. Downloads resume if interrupted and are checked
+  against SHA256 hashes. Setup runs from a page in the browser, and the same API can drive a setup window
+  inside the game.
+- **Runs the model.** It starts the stock llama.cpp server as a child process. A context balancer picks the
+  number of slots, the context per slot and how many experts to offload from the measured free video memory.
+  It leaves room for the game, shrinks when the game needs memory and grows back when the game is idle.
+- **Can run a mod's agent.** If the mod's profile names a Python wheel, the engine installs it in its own
+  environment and runs it.
+- **Stops with the game.** When the game exits or crashes, everything stops.
 
-A mod can instead point at any OpenAI-compatible endpoint; the engine then only proxies to it.
+A mod can instead point at any OpenAI compatible endpoint, and the engine then only forwards requests to it.
 
-Models in the catalog: `gemma4-rp-maxxed` (16 GB and 12 GB cards), `Gemma 4 E4B` (8 GB), and
-`Gemma 4 E2B`, a flagged fallback for small machines that front ends warn about.
+Models in the catalog: Gemma 4 26B RP (16 GB and 12 GB cards), Gemma 4 E4B RP (8 GB cards), and stock
+Gemma 4 E2B, a fallback for small machines that the mod warns about.
 
 ## Build and test
 
@@ -29,22 +31,26 @@ go vet ./... && go test ./...
 ./build.sh
 ```
 
-`build.sh` cross-compiles Linux, Windows and macOS binaries into `dist/<os>-<arch>/`. Tests need no
-GPU and no network; they use a fake llama-server.
+`build.sh` builds Linux, Windows and macOS binaries into `dist/<os>-<arch>/`. Tests need no
+GPU and no network. They use a fake model server.
 
-The sizing core (footprint, shape chooser, calibration book, GGUF header reader) is a nested Go
+The sizing core (footprint, shape chooser, calibration book and GGUF header reader) is a nested Go
 module, `github.com/CharlesMod/easyEngine/core`, that other programs can require by its tag
-(`core/vX.Y.Z`); see docs/ENGINE.md section 13.
+(`core/vX.Y.Z`). See section 13 of [the engine design](docs/ENGINE.md).
 
 ## Docs
 
-- [docs/ENGINE.md](docs/ENGINE.md): design and contract (control API, game profile, CLI, the
-  context balancer).
-- [docs/FOOTPRINTS.md](docs/FOOTPRINTS.md): what each catalog model costs on a card, as measured,
+- [Engine design](docs/ENGINE.md): the control API, the game profile, the command line and the
+  context balancer.
+- [Footprints](docs/FOOTPRINTS.md): what each catalog model costs on a card, as measured,
   and how the planner uses it.
-- [docs/SAMPLERS.md](docs/SAMPLERS.md): the sampler settings each model is meant to use and how
+- [Samplers](docs/SAMPLERS.md): the sampler settings each model is meant to use and how
   the proxy enforces them.
 
 ## Used by
 
-- [RimWorldLLM](https://github.com/CharlesMod/RimWorldLLM) (HermesVoice for RimWorld).
+- [RimWorldLLM](https://github.com/CharlesMod/RimWorldLLM), a RimWorld mod.
+
+## License
+
+MIT, copyright (c) 2026 Charleszard. See [LICENSE](LICENSE).

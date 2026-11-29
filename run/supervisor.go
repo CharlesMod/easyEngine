@@ -319,7 +319,9 @@ type Supervisor struct {
 	agent agentMgr
 	// clients is the attachments and the running mind's slot map (run/clients.go).
 	clients clientReg
-	wg      sync.WaitGroup
+	// minds are the models laid on cards a caller chose, beside the engine's own (run/minds.go).
+	minds mindReg
+	wg    sync.WaitGroup
 }
 
 // New builds a supervisor. Call Run to start the watchdog.

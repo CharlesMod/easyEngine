@@ -190,6 +190,46 @@ func MeasureReserveOn(pic gpusense.Picture, hw probe.Hardware, host HostInfo, es
 	} else if k, has := adapterByIndex(as, keep); keep >= 0 && has && !pooled(k) && k.DedicatedMiB >= e.DedicatedMiB {
 		e = k // between a stop and the next start (a resize, a crash) the server holds nothing
 	}
+	return reserveAt(sum, pic, hw, host, estimateMiB, e)
+}
+
+// MeasureReserveCard is the reserve on the card a caller names (its adapter index), as though
+// the engine ran there: what others hold on it, the host's share and the margin. ok is false when
+// no discrete card has that index. It reads only; the engine's own choice of card is untouched.
+func MeasureReserveCard(pic gpusense.Picture, hw probe.Hardware, host HostInfo, estimateMiB int, card int) (sum gpusense.GPUSummary, ok bool) {
+	estimateMiB = max(estimateMiB, 0)
+	as := pic.Adapters
+	if len(as) == 0 {
+		as = adaptersFromHW(hw)
+		pic = gpusense.Picture{Adapters: as, Processes: pic.Processes, Sources: pic.Sources}
+	}
+	e, has := adapterByIndex(as, card)
+	if !has || pooled(e) || e.DedicatedMiB <= 0 {
+		return gpusense.GPUSummary{}, false
+	}
+	sum = gpusense.GPUSummary{Adapters: as, EngineAdapter: -1, HostAdapter: -1, HostIntegrated: "unknown"}
+	sum.Reserve.OthersBasis, sum.Reserve.HostBasis = "none", "none"
+	sum, _ = reserveAt(sum, pic, hw, host, estimateMiB, e)
+	return sum, true
+}
+
+// Discrete is the index of every discrete card in the picture (or hw where nothing was sensed).
+func Discrete(pic gpusense.Picture, hw probe.Hardware) []int {
+	as := pic.Adapters
+	if len(as) == 0 {
+		as = adaptersFromHW(hw)
+	}
+	var out []int
+	for _, a := range as {
+		if !pooled(a) && a.DedicatedMiB > 0 {
+			out = append(out, a.Index)
+		}
+	}
+	return out
+}
+
+// reserveAt measures the reserve with the engine on adapter e (MeasureReserveOn, MeasureReserveCard).
+func reserveAt(sum gpusense.GPUSummary, pic gpusense.Picture, hw probe.Hardware, host HostInfo, estimateMiB int, e gpusense.Adapter) (gpusense.GPUSummary, int) {
 	sum.EngineAdapter = e.Index
 	total := capacity(e, hw)
 

@@ -38,6 +38,7 @@ var book = []event.Decl{
 	{Name: "client", Kind: event.Fact, Keyed: true, What: "a paired client seen in this life (key: its client id): {name, attachments}; attachments are its standing attachments' ids, said again when they change; never a token"},
 	{Name: "attachment", Kind: event.Fact, Keyed: true, What: "one use of the engine by a client (key: the attachment id): {attachment, name, key, client_id, local, presence, pid, slots: {want, min, given, first, pending, unserved}, ctx_per_slot: {asked, given}, server: {taken, not_taken, checked}, model, agent}; gone when it leaves"},
 	{Name: "wants", Kind: event.Fact, What: "the engine's wants, the attachments' merged: {slots, min_slots, ctx_max, ctx_floor, from, unserved: [{attachment, why}], vacant: [{first, count, key}], server}; vacant ranges are the running mind's slots whose attachment left"},
+	{Name: "minds", Kind: event.Fact, Keyed: true, What: "a mind laid on cards a caller chose (POST /engine/v1/minds; key: its name): {name, model, path, cards, shape, phase: starting|ready|ended, why, pid, port, started, log}; gone when it is stopped"},
 	{Name: "mark", Kind: event.Happening, What: "a marker said from outside (a test, a client) to order what came before it: {what}"},
 }
 

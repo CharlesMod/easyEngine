@@ -910,7 +910,8 @@ Memory counters per process and adapter (1 MiB resolution, newcomers at `--yield
 macOS (Apple silicon, unified memory, no root): no per-process GPU memory exists, and no event.
 The 1 s level runs `ioreg` twice: the GPU's clients (`AGXDeviceUserClient`,
 `IOGPUDeviceUserClient`; each `IOUserClientCreator` is "pid N, name") give one row per client at
-0 MiB, so a process that opened the GPU is a newcomer (an opener); and the accelerator's
+0 MiB, under `--yield-min-mib`, and no opener is counted (on a Mac nearly every application
+opens the GPU, so an open is no sign of use, unlike /dev/nvidia's on Linux); and the accelerator's
 `In use system memory` gives one row, pid -1 "others on the GPU", for the whole GPU (bytes,
 kept in whole MiB). The engine's own share is inside that row; the baseline absorbs it, and
 growth beyond `--yield-floor-mib` (128) counts as another application. Launchers (Steam's

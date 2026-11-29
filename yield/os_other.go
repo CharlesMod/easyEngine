@@ -3,16 +3,8 @@
 package yield
 
 import (
-	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strconv"
-	"strings"
-	"time"
-
-	"github.com/CharlesMod/easyEngine/probe"
-	"github.com/CharlesMod/easyEngine/probe/gpusense"
 
 	"github.com/CharlesMod/easyEngine/host"
 )
@@ -38,30 +30,17 @@ func (o *otherOS) Launches() []Launch {
 	return nil
 }
 
-// Openers are the processes that opened the GPU (macOS: the IOUserClientCreator of each GPU
-// user client in ioreg), skipping those skip says. It is read on the 1 s level; macOS gives no
-// event for an open.
-func (o *otherOS) Openers(skip func(pid int) bool) map[int]string {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	out := map[int]string{}
-	for pid, name := range gpusense.DarwinClients(ctx, probe.OSSources{}) {
-		if skip == nil || !skip(pid) {
-			out[pid] = name
-		}
-	}
-	return out
-}
+// Openers: none. On a Mac nearly every application opens the GPU (a browser tab, a window), so
+// an open is no sign of another application's use, as /dev/nvidia's is on Linux; the GPU's
+// clients are read as rows of 0 MiB by gpusense (under MinNew), and another application's use
+// is the "others on the GPU" row growing past the Floor (128 MiB).
+func (o *otherOS) Openers(func(int) bool) map[int]string { return nil }
 
-// Under walks pid's parents with `ps -o ppid=` (no cgo).
+// Under walks pid's parents (parentOf: the kernel's process table on macOS, read in place).
 func (o *otherOS) Under(pid, anc int) bool {
 	for i := 0; i < 64 && pid > 1 && anc > 0; i++ {
-		b, err := exec.Command("ps", "-o", "ppid=", "-p", strconv.Itoa(pid)).Output()
-		if err != nil {
-			return false
-		}
-		pid, err = strconv.Atoi(strings.TrimSpace(string(b)))
-		if err != nil {
+		var ok bool
+		if pid, ok = parentOf(pid); !ok {
 			return false
 		}
 		if pid == anc {

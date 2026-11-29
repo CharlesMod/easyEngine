@@ -2270,7 +2270,20 @@ mind on one card is measured once ready (its card memory read, `Config.Measure`)
 kept in the calibration book, keyed by the file's path and size, the card's name and the build; a
 later `fit` of that file on a card of that name is then `basis: measured`.
 
-What a mind does not do yet: yield to a game, take attachments or samplers, or count in the engine's own plan beyond the memory it holds (the engine's mind sees
+A mind takes attachments of its own: `POST /minds/<name>/engine/v1/attach` with the engine's attach
+body (`{name, hold, profile: {slots, min_slots, ctx_per_slot}}`) answers the engine's attach view
+(`attachment`, `slots: {want, min, given, first, why}`, `ctx_per_slot`), held open as NDJSON with
+`hold` (the view, then `{"end": word}`; its close is the leave), or left with `DELETE
+/minds/<name>/engine/v1/attach/<id>`. A call naming the attachment in `X-Easy-Client` numbers its
+slots from 0 in `id_slot` and is sent to the mind's slot it stands for (`slot_out_of_range` past its
+count). It is given as many of `slots` as are free; with fewer free than `min_slots` it shares the least
+shared held slots rather than wait (said in `slots.why`: "slot N shared with X: no free slot"), as
+every call shared a mind's slots before attachments. A slot is kept for the name that held it last, saved as `kept.json` beside the saved
+contexts: a name gets its own kept slots back first, then slots nobody keeps, and another name's
+kept slot only when none is left, which is said on the taker's first miss ("slot N taken from client
+X: no free slot"). The same name attaching again from the same caller is the same attachment.
+
+What a mind does not do yet: yield to a game, or count in the engine's own plan beyond the memory it holds (the engine's mind sees
 it as others on its card).
 
 ### 7n. Prompt cache health

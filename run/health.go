@@ -96,6 +96,9 @@ type slotHeld struct {
 	// lost is why a context that should be there is not (a restore failed, a shape changed);
 	// the next call on the slot is weighed against its whole prompt and given this why.
 	lost string
+	// taken is why the slot's next caller found another client's context there (its own
+	// attachment took the slot from that client: no free slot), said on its miss.
+	taken string
 }
 
 type mindCache struct {
@@ -142,6 +145,18 @@ func (s *Supervisor) healthLaid(mind string, held map[int]int, lost map[int]stri
 		mc.held[fmt.Sprint(i)] = &slotHeld{lost: why}
 	}
 	h.minds[mind] = mc
+}
+
+// healthTaken notes why slot of mind holds another client's context for its next caller.
+func (s *Supervisor) healthTaken(mind string, slot int, why string) {
+	h := &s.health
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if mc := h.minds[mind]; mc != nil {
+		if sh := mc.held[fmt.Sprint(slot)]; sh != nil {
+			sh.taken = why
+		}
+	}
 }
 
 // HealthCall counts one completion of mind (the main model is "main") for client on slot (-1:
@@ -194,6 +209,8 @@ func (s *Supervisor) HealthCall(mind, client string, slot, cached, fresh, predic
 	case sh.tokens > 0:
 		could = min(prompt, sh.tokens)
 		switch {
+		case slot >= 0 && sh.client != "" && sh.client != client && sh.taken != "":
+			why = sh.taken
 		case slot >= 0 && sh.client != "" && sh.client != client:
 			why = fmt.Sprintf("slot %d was last used by another client (%s)", slot, sh.client)
 		case slot < 0 && mc.lastClient != "" && mc.lastClient != client:
@@ -227,7 +244,7 @@ func (s *Supervisor) HealthCall(mind, client string, slot, cached, fresh, predic
 		mc.Slots[sk] = sf
 	}
 	sf.add(cached, fresh, cold, miss)
-	sh.client, sh.tokens, sh.lost = client, prompt+predicted, ""
+	sh.client, sh.tokens, sh.lost, sh.taken = client, prompt+predicted, "", ""
 	mc.lastClient = client
 	var m CacheMiss
 	if miss {

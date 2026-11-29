@@ -323,6 +323,8 @@ type Supervisor struct {
 	minds mindReg
 	// health is the prompt cache count of every mind and the main model (health.go).
 	health healthReg
+	// seats is the attachments on minds (mindseats.go).
+	seats seatReg
 
 	wg sync.WaitGroup
 }

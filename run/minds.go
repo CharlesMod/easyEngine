@@ -530,6 +530,7 @@ func (s *Supervisor) StopMind(name string) error {
 		}
 		m.proc.Stop(10 * time.Second) // the lifecycle's own grace before a kill
 	}
+	s.endSeats(name)
 	s.sayGone("minds", name)
 	s.sayGone("health", name)
 	return nil

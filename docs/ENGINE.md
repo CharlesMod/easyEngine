@@ -2343,10 +2343,14 @@ says the shape (and slots busy, calls in the air, calls held) or re-forms it.
 - A mind laid with `"shape": "free"` is re-formed by the engine itself: (wider) a completion the
   server refuses as longer than a slot (exceed_context_size_error) re-forms the mind to the most
   slots of the same total room that hold it with head room (max(n/4, 2048)), and is sent again;
-  (narrower) when as many calls wait as there are slots, every slot busy, and at least a slot's
-  worth of calls have landed since the last laying, it goes to twice the slots of half the room
-  (at most 16), only while the widest prompt held fits half with head room. Each is in the log
-  and the mind's `last_shape {at, from, to, why, auto, put_back, took_s}` on the minds fact.
+  (narrower) with every slot busy, calls waiting and a call landed since the last laying: back to
+  the shape it was given (laid or last asked) when it is wider than that now; else, with as many
+  waiting as there are slots, twice the slots of half the room (at most 16). What the narrower
+  slot must hold with head room is the widest call in the air or waiting (guessed from its body,
+  four bytes a token, 512 a picture), not a kept cache: a kept cache too long for the new slots
+  is let go. A rule that holds a narrowing back is said once in the log ("not narrowed ...:
+  why"). Each re-forming is in the log, in the mind's `last_shape {at, from, to, why, auto,
+  put_back, took_s}` on the minds fact, and in `easy-engine shape <mind>`.
 - A mind's card memory is read at ready, again after its first calls and every 64th: the book
   keeps the highest, and a ready reading carries what calls were seen to add (at least 256 MiB
   for a mind with a projector), so a fit packed by margin_mib leaves room for a picture.

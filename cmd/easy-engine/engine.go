@@ -77,6 +77,8 @@ func runEngine(args []string, kind launch, implicit bool) int {
 	}
 	fs := newFlags(name)
 	profile := fs.String("profile", "", "game profile file")
+	missFloor := fs.Float64("miss-floor", run.DefaultMissFloor, "cache health: a completion that reads less than this share of what it could from the prompt cache is a miss (GET /engine/v1/health)")
+	missFresh := fs.Int("miss-fresh", run.DefaultMissFresh, "cache health: a miss also reads more than this many prompt tokens fresh")
 	mindsFile := fs.String("minds", "", "a JSON list of minds to lay once the engine listens: [{name, path | model, ctx_per_slot, slots, kv_type, cards}] (docs/ENGINE.md section 7m)")
 	port := fs.Int("port", ifApp(appMode, conf.Listen.Port, 0), "control API port (default 47480)")
 	host := fs.String("host", ifApp(appMode, conf.Listen.Host, "127.0.0.1"), "listen address (beyond loopback every request needs the bearer token: easy-engine token)")
@@ -146,6 +148,8 @@ func runEngine(args []string, kind launch, implicit bool) int {
 	}
 	o := app.Options{
 		Minds:       minds,
+		MissFloor:   *missFloor,
+		MissFresh:   *missFresh,
 		Yield:       yc,
 		ProfilePath: *profile, ParentPIDs: parents, Host: *host, Port: *port,
 		Linger: *linger, LingerSet: lingerSet, Version: version, Open: *open, Vision: *vision,

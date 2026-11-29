@@ -321,7 +321,10 @@ type Supervisor struct {
 	clients clientReg
 	// minds are the models laid on cards a caller chose, beside the engine's own (run/minds.go).
 	minds mindReg
-	wg    sync.WaitGroup
+	// health is the prompt cache count of every mind and the main model (health.go).
+	health healthReg
+
+	wg sync.WaitGroup
 }
 
 // New builds a supervisor. Call Run to start the watchdog.
@@ -391,6 +394,9 @@ func (s *Supervisor) addError(format string, a ...any) {
 }
 
 func (s *Supervisor) setPhaseLocked(phase, msg string) {
+	if phase == "ready" && s.phase != "ready" { // a model server up anew: its slots begin empty
+		s.healthLaid("main", nil, nil)
+	}
 	s.phase, s.message = phase, msg
 	s.say("phase", "", map[string]string{"phase": phase, "message": msg})
 	s.refreshLocked()

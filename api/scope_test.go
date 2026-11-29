@@ -39,6 +39,7 @@ var scopeRoutes = []route{
 	{"GET", "pairing", false, false},
 	{"POST", "pairing/answer", false, false},
 	{"GET", "status", true, false},
+	{"GET", "health", true, false}, // a paired client reads its own figures (health.go)
 	{"POST", "attach", true, false},
 	{"DELETE", "attach/abc", true, false},
 	{"POST", "look", true, false}, // the one way a remote caller's images reach the model (look.go)

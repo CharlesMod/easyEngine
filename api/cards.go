@@ -119,11 +119,20 @@ func (a *API) mindProxy(w http.ResponseWriter, r *http.Request) {
 	r2 := r.Clone(r.Context())
 	r2.URL.Path = "/" + path
 	r2.Header.Del("Authorization")
+	att := strings.TrimSpace(r2.Header.Get(ClientHeader))
+	r2.Header.Del(ClientHeader) // the engine's word, not the model server's
+	if len(att) > 64 {
+		att = "-"
+	}
 	if !a.mindSampler(w, r2, name) {
 		return
 	}
 	p := httputil.NewSingleHostReverseProxy(u)
 	p.FlushInterval = -1 // a streamed reply is passed on as it comes
+	if r2.Method == http.MethodPost && completionPath(r2.URL.Path) {
+		r2.Header.Del("Accept-Encoding") // a compressed reply could not be read for its timings
+		p.ModifyResponse = a.tapHealth(nil, name, healthClient(r, att), askedSlot(r2))
+	}
 	p.ServeHTTP(w, r2)
 }
 

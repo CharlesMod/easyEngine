@@ -2,8 +2,10 @@ package run
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -180,19 +182,24 @@ func slotFile(m Mind, slot int) string {
 
 // slotCallMind asks a mind's server to save or restore one slot (llama-server's own
 // /slots/<id>?action=); it answers once the server has done it.
-func slotCallMind(url, action, file string, slot int) error {
+func slotCallMind(url, action, file string, slot int) (int, error) {
 	body := strings.NewReader(fmt.Sprintf(`{"filename": %q}`, file))
 	// Clock: a timeout on one call (the server's own, on this machine); a large cache takes a while.
 	c := &http.Client{Timeout: 120 * time.Second}
 	r, err := c.Post(fmt.Sprintf("%s/slots/%d?action=%s", url, slot, action), "application/json", body)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	r.Body.Close()
+	defer r.Body.Close()
 	if r.StatusCode != 200 {
-		return fmt.Errorf("%s slot %d: %s", action, slot, r.Status)
+		return 0, fmt.Errorf("%s slot %d: %s", action, slot, r.Status)
 	}
-	return nil
+	var rep struct {
+		Restored int `json:"n_restored"`
+		Saved    int `json:"n_saved"`
+	}
+	json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&rep)
+	return rep.Restored + rep.Saved, nil
 }
 
 // Minds is GET /engine/v1/minds.
@@ -516,7 +523,7 @@ func (s *Supervisor) StopMind(name string) error {
 		if m.Phase == "ready" { // its prompt cache kept for the next time it is laid
 			url := fmt.Sprintf("http://127.0.0.1:%d", m.Port)
 			for i := 0; i < m.Shape.Slots; i++ {
-				if err := slotCallMind(url, "save", slotFile(m.Mind, i), i); err != nil {
+				if _, err := slotCallMind(url, "save", slotFile(m.Mind, i), i); err != nil {
 					s.logf("mind %s: %v", name, err)
 				}
 			}
@@ -524,6 +531,7 @@ func (s *Supervisor) StopMind(name string) error {
 		m.proc.Stop(10 * time.Second) // the lifecycle's own grace before a kill
 	}
 	s.sayGone("minds", name)
+	s.sayGone("health", name)
 	return nil
 }
 
@@ -584,17 +592,28 @@ func numaNodeOf(pci string) (int, bool) {
 }
 
 // layBackMind restores each slot of m from the file its last stop saved (a file of another model
-// or shape is not there, by its name).
+// or shape is not there, by its name), and starts the mind's cache health count with what each
+// slot holds now, or why a saved context is not there.
 func (s *Supervisor) layBackMind(m Mind, url, slots string) {
+	held, lost := map[int]int{}, map[int]string{}
 	for i := 0; i < m.Shape.Slots; i++ {
 		f := slotFile(m, i)
 		if _, err := os.Stat(filepath.Join(slots, f)); err != nil {
+			if others := otherShapes(m, slots, i); len(others) > 0 {
+				lost[i] = fmt.Sprintf("the saved context of slot %d is of another model or shape (%s), not laid back into this one", i, strings.Join(others, ", "))
+			}
 			continue
 		}
-		if err := slotCallMind(url, "restore", f, i); err != nil {
+		n, err := slotCallMind(url, "restore", f, i)
+		if err != nil {
 			s.logf("mind %s: %v", m.Name, err)
+			lost[i] = fmt.Sprintf("the saved context %s was not laid back: %v", f, err)
 		} else {
-			s.logf("mind %s: slot %d laid back from %s", m.Name, i, f)
+			s.logf("mind %s: slot %d laid back from %s (%d tokens)", m.Name, i, f, n)
+			if n > 0 {
+				held[i] = n
+			}
 		}
 	}
+	s.healthLaid(m.Name, held, lost)
 }

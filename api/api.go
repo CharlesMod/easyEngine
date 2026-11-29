@@ -372,6 +372,10 @@ func (a *API) engine(w http.ResponseWriter, r *http.Request) {
 		if need("POST") {
 			a.look(w, r)
 		}
+	case "health":
+		if need("GET") {
+			a.health(w, r)
+		}
 	case "facts":
 		if need("GET") {
 			a.S.Hub().ServeFacts(w, r)

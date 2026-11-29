@@ -56,6 +56,9 @@ type Options struct {
 	// Minds are laid once the engine listens (serve --minds FILE; docs/ENGINE.md section 7m), each
 	// on its own cards, one after another; a mind that cannot be laid is logged and the rest go on.
 	Minds []run.MindAsk
+	// MissFloor and MissFresh judge a prompt cache miss (run.Config; zero: the defaults).
+	MissFloor float64
+	MissFresh int
 
 	// Resident is the app (easy-engine app): the engine never ends with its clients. The model
 	// waits unloaded for a connection (an attach or a request), and when the last attached
@@ -346,6 +349,7 @@ func Serve(ctx context.Context, o Options) (Result, error) {
 	cfg := run.Config{DataDir: dir, Profile: prof, Version: o.Version, Parents: w.PIDs, StartSleeping: o.Resident, Vision: o.Vision, // the app waits for a connection
 		ProfileGiven:   o.Profile != nil || o.ProfilePath != "", // a profile given is the base client
 		RemoteListener: !loopback}                               // another machine may call: never the RAM prompt cache
+	cfg.MissFloor, cfg.MissFresh = o.MissFloor, o.MissFresh
 	if o.Yield != nil {
 		y := *o.Yield
 		y.Except = append(append([]string{}, y.Except...), prof.YieldExcept...)

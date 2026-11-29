@@ -2273,6 +2273,33 @@ later `fit` of that file on a card of that name is then `basis: measured`.
 What a mind does not do yet: yield to a game, take attachments or samplers, or count in the engine's own plan beyond the memory it holds (the engine's mind sees
 it as others on its card).
 
+### 7n. Prompt cache health
+
+Every completion the engine passes on, to the main model (`main`) or to a mind (`/minds/<name>/`),
+is counted from the reply's own `timings` (llama-server's `cache_n`, `prompt_n`, `predicted_n`, in a
+whole reply or a stream's last event): per mind, per client (the caller's identity, with its
+attachment `X-Easy-Client` when it names one) and per slot (the request's `id_slot`, else `none`).
+
+A call's reuse is `cache_n / min(its prompt, what that slot held after its last call)`; for a call
+naming no slot, what that client's last call left. A **miss** is reuse under `--miss-floor` (0.5)
+with more than `--miss-fresh` (256) tokens read fresh, when there was something to reuse: an
+earlier call on the slot since the mind was laid, or a saved context laid back (a slot laid back
+counts what it holds; one whose saved context could not be laid back, or is of another model or
+shape, is weighed against the whole prompt). A first call with nothing to reuse is `cold`, never a
+miss. A miss says why where the engine can tell: the slot was last used by another client; the
+call named no slot and another client called since; a saved context was not laid back, or is of
+another shape or model; else the prompt changed at its front after `cache_n` tokens (the engine
+cannot see further).
+
+- `GET /engine/v1/health`: `{miss_floor, miss_fresh, minds: {<name>: {calls, cached, fresh, cold,
+  misses, last_prompt, reuse, laid, clients: {...}, slots: {...}}}, misses: [the last 20]}`. A paired
+  token may ask it and reads only its own clients' figures and misses.
+- The reading `health` (keyed by mind) stands with each mind's counts; the happening `cache.miss`
+  says each miss; the log has a `cache miss:` line for each.
+- `easy-engine health [--json]` prints it short.
+
+The counts start again when a mind is laid or the main model's server comes up.
+
 ## 8. Game profile
 
 Written by the game's mod, passed with `--profile`. Game-agnostic fields only:

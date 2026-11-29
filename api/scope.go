@@ -42,7 +42,7 @@ func pairedMay(id string, r *http.Request) bool {
 			return true
 		}
 		switch {
-		case p == "/engine/v1/status":
+		case p == "/engine/v1/status", p == "/engine/v1/health": // health: its own figures only
 			return r.Method == http.MethodGet
 		case p == "/engine/v1/attach":
 			return r.Method == http.MethodPost

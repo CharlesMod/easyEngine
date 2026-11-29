@@ -64,6 +64,7 @@ func usage() {
   easy-engine install --model ID [--yes]
   easy-engine import  PATH
   easy-engine status | stop
+  easy-engine health  [--json]                  the prompt cache count of every mind: calls, reuse, misses and why
   easy-engine version
 `)
 }
@@ -120,6 +121,8 @@ func realMain() int {
 		code = cmdPair(args)
 	case "status":
 		code = cmdStatus()
+	case "health":
+		code = cmdHealth(args)
 	case "stop":
 		code = cmdStop()
 	case "version", "--version", "-v":
@@ -419,6 +422,41 @@ func cmdToken(args []string) int {
 		return 1
 	}
 	fmt.Println(tok)
+	return 0
+}
+
+// cmdHealth prints GET /engine/v1/health short (--json: as it is).
+func cmdHealth(args []string) int {
+	fs := flag.NewFlagSet("health", flag.ContinueOnError)
+	asJSON := fs.Bool("json", false, "print the whole answer as JSON")
+	if fs.Parse(args) != nil {
+		return 2
+	}
+	tg, ok := engineTarget()
+	if !ok {
+		fmt.Fprintln(os.Stderr, "easy-engine: no engine is running")
+		return 1
+	}
+	req, _ := tg.NewRequest("GET", "/engine/v1/health", nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	defer resp.Body.Close()
+	if *asJSON || resp.StatusCode != 200 {
+		io.Copy(os.Stdout, resp.Body)
+		return 0
+	}
+	var h run.Health
+	if err := json.NewDecoder(resp.Body).Decode(&h); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	fmt.Printf("miss: reuse under %.2f with more than %d fresh tokens\n", h.Floor, h.Fresh)
+	for _, l := range h.Lines() {
+		fmt.Println(l)
+	}
 	return 0
 }
 

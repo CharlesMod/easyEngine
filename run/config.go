@@ -125,6 +125,11 @@ func (p *Profile) defaults() {
 // Config holds everything injectable. Zero values get production defaults.
 type Config struct {
 	DataDir string
+	// MissFloor and MissFresh judge a cache miss (health.go): reuse under the floor with more
+	// fresh prompt tokens than MissFresh. Zero: 0.5 and 256.
+	MissFloor float64
+	MissFresh int
+
 	Profile Profile
 	Version string
 	// Vision wants the vision projector for this run (serve --vision), whatever the setting says.

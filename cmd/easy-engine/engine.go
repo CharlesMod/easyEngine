@@ -148,6 +148,7 @@ func runEngine(args []string, kind launch, implicit bool) int {
 	}
 	o := app.Options{
 		Minds:       minds,
+		MindsFile:   *mindsFile,
 		MissFloor:   *missFloor,
 		MissFresh:   *missFresh,
 		Yield:       yc,

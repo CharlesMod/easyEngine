@@ -2313,6 +2313,32 @@ cannot see further).
 
 The counts start again when a mind is laid or the main model's server comes up.
 
+### 7o. Re-forming a mind while the engine runs
+
+`POST /engine/v1/minds/<name>/shape {"slots": n, "ctx_per_slot": c, "drain_s": bound}` re-forms a
+running mind into another split of its cards; `easy-engine shape <mind> [<slots> <ctx> [<drain s>]]`
+says the shape (and slots busy, calls in the air, calls held) or re-forms it.
+
+- The door: from the call on, a new call to `/minds/<name>/...` waits at the engine's door (it is
+  not refused); the same door holds calls while a mind is being laid at all (POST, or serve
+  --minds at start), so a client sees no 404 for a mind that is coming up. A mind that is only
+  named (lazy, stopped) still answers 404, and the `minds` fact on the event stream says each phase.
+- Calls in the air land first, up to `drain_s` (default 120 s); a call still in the air then is cut
+  off and counted (`cut_off`). Attachments are not calls in the air.
+- Every slot is saved (`<model>-slot<i>.bin`, its tokens in `slots.json`), the server is laid again
+  in the new shape, and each saved slot whose tokens fit the new slot is laid back: by restore when
+  the slot count is the same (llama-server's file holds one stream a slot; another count refuses it,
+  "n_stream mismatch"), else its tokens are read again into the slot in the background once the door
+  opens (a call to that slot waits behind it in the server's queue). Files of slots beyond the new
+  count stay for a wider shape later. Files named the old way (`<model>-<ctx>-<i>.bin`) are laid back once.
+- When the slot count changes, every attachment's seat ends (`mind_stopped`); kept names stay by slot.
+- A shape that does not fit puts the old one back (409, `put_back`, `why`).
+- The new shape is written into serve `--minds FILE` (`FILE.prev` the one before), so the next
+  start lays it.
+- The answer: `{mind, from, to, put_back, why, held, cut_off, drain_bound_s, saved, kept, steps:
+  [{step, s}], took_s}`; each laying's steps are also `load` on the mind in `GET /engine/v1/minds`,
+  beside `in_flight`, `held` and `slots_now: [{id, busy}]`.
+
 ## 8. Game profile
 
 Written by the game's mod, passed with `--profile`. Game-agnostic fields only:

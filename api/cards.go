@@ -75,6 +75,24 @@ func (a *API) cardsRoute(w http.ResponseWriter, r *http.Request, ctx context.Con
 			w.Header().Set("Allow", "GET, POST")
 			fail(w, http.StatusMethodNotAllowed, "use GET or POST")
 		}
+	case strings.HasPrefix(name, "minds/") && strings.HasSuffix(name, "/shape"):
+		if need("POST") {
+			var in run.ShapeAsk
+			if err := decode(r, &in); err != nil {
+				failCode(w, 400, "bad_request", "body must be {\"slots\": n, \"ctx_per_slot\": n, \"drain_s\": bound for calls in the air}")
+				return true
+			}
+			got, err := a.S.Reshape(strings.TrimSuffix(strings.TrimPrefix(name, "minds/"), "/shape"), in)
+			if err != nil {
+				mindFail(w, err)
+				return true
+			}
+			code := 200
+			if got.PutBack {
+				code = 409
+			}
+			writeJSON(w, code, got)
+		}
 	case strings.HasPrefix(name, "minds/"):
 		if need("DELETE") {
 			if err := a.S.StopMind(strings.TrimPrefix(name, "minds/")); err != nil {
@@ -106,15 +124,20 @@ func mindFail(w http.ResponseWriter, err error) {
 func (a *API) mindProxy(w http.ResponseWriter, r *http.Request) {
 	rest := strings.TrimPrefix(r.URL.Path, "/minds/")
 	name, path, _ := strings.Cut(rest, "/")
-	base, ok := a.S.MindURL(name)
+	// the door: a call to a mind being re-formed waits here, then is counted in the air
+	base, leave, ok := a.S.MindEnter(r.Context(), name)
 	if !ok {
 		failCode(w, 404, "mind_unknown", "no mind of that name is ready (GET /engine/v1/minds)")
 		return
 	}
+	defer leave()
 	u, err := url.Parse(base)
 	if err != nil {
 		fail(w, 500, err.Error())
 		return
+	}
+	if strings.HasPrefix(path, "engine/v1/attach") { // a held attachment is not a call in the air
+		leave()
 	}
 	if a.mindAttachRoute(w, r, name, path) {
 		return

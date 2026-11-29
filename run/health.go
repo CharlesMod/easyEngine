@@ -3,6 +3,7 @@ package run
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -332,18 +333,18 @@ func (h Health) Lines() []string {
 	return out
 }
 
-// otherShapes names the saved contexts of slot under another model or context size, for a why:
-// the files are named <model>-<ctx>-<slot>.bin, so a reshape or a new model leaves them unread.
+// otherShapes names the saved contexts of slot under another model, for a why: the files are
+// named <model>-slot<slot>.bin (up to f890fbd <model>-<ctx>-<slot>.bin), so a new model leaves them unread.
 func otherShapes(m Mind, slots string, slot int) []string {
 	ents, err := os.ReadDir(slots)
 	if err != nil {
 		return nil
 	}
 	var out []string
-	suffix := fmt.Sprintf("-%d.bin", slot)
+	mine := strings.TrimSuffix(filepath.Base(m.Path), ".gguf") + "-"
 	for _, e := range ents {
 		n := e.Name()
-		if strings.HasSuffix(n, suffix) && n != slotFile(m, slot) {
+		if (strings.HasSuffix(n, fmt.Sprintf("-slot%d.bin", slot)) || strings.HasSuffix(n, fmt.Sprintf("-%d.bin", slot))) && !strings.HasPrefix(n, mine) {
 			out = append(out, n)
 		}
 	}

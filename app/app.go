@@ -56,6 +56,8 @@ type Options struct {
 	// Minds are laid once the engine listens (serve --minds FILE; docs/ENGINE.md section 7m), each
 	// on its own cards, one after another; a mind that cannot be laid is logged and the rest go on.
 	Minds []run.MindAsk
+	// MindsFile is the file Minds were read from: a re-formed mind's shape is kept there.
+	MindsFile string
 	// MissFloor and MissFresh judge a prompt cache miss (run.Config; zero: the defaults).
 	MissFloor float64
 	MissFresh int
@@ -475,6 +477,7 @@ func Serve(ctx context.Context, o Options) (Result, error) {
 	an.apply(sup.Discovery(), info())
 	defer an.close()
 	sup.Run()
+	sup.SetMindsFile(o.MindsFile)
 	if len(o.Minds) > 0 {
 		go func() {
 			for _, m := range o.Minds {

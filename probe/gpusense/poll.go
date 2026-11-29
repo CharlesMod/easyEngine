@@ -22,11 +22,29 @@ func Procs(ctx context.Context, s probe.Sources, as []Adapter) ([]Process, map[s
 		for _, a := range as {
 			if a.VendorID == 0x10de || a.Vendor == "nvidia" {
 				nv = append(nv, a)
-			} else {
+			} else if fdinfoReports(a) {
 				other = append(other, a)
 			}
 		}
 		var out []Process
+		if _, real := s.(probe.OSSources); real && len(nv) > 0 { // NVML in place: no process started
+			if all, ps, err := nvmlRead(true); err == nil {
+				byPCI := map[string]int{}
+				for _, a := range nv {
+					byPCI[a.PCI] = a.Index
+				}
+				for _, p := range ps {
+					if i, ok := byPCI[all[p.Adapter].PCI]; ok {
+						p.Adapter = i
+						out = append(out, p)
+					}
+				}
+				src["nvml"] = "ok"
+				nv = nil
+			} else {
+				src["nvml"] = err.Error()
+			}
+		}
 		if len(nv) > 0 {
 			b, err := s.Run(ctx, "nvidia-smi", "-q", "-d", "PIDS")
 			if err == nil {
@@ -137,3 +155,8 @@ func parseNvidiaPIDs(out []byte, as []Adapter) ([]Process, error) {
 	flush()
 	return res, nil
 }
+
+// fdinfoReports is whether an adapter's driver says each client's memory in /proc/*/fdinfo (AMD's
+// and Intel's do): walking every process's open files for another card (a server's Matrox BMC
+// display, mgag200) costs ~90 ms of CPU a read on a busy machine and finds nothing.
+func fdinfoReports(a Adapter) bool { return a.VendorID == 0x1002 || a.VendorID == 0x8086 }

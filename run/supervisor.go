@@ -1255,6 +1255,12 @@ func freePort() (int, error) {
 }
 
 func nvidiaMeasure(ctx context.Context, pid int) (int, error) {
+	if mib, ok := gpusense.NVMLProcMiB(pid); ok { // NVML in place: no nvidia-smi started
+		if mib == 0 {
+			return 0, errors.New("pid not listed")
+		}
+		return mib, nil
+	}
 	out, err := exec.CommandContext(ctx, "nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits").Output()
 	if err != nil {
 		return 0, err

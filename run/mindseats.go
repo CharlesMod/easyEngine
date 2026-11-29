@@ -267,6 +267,9 @@ func (s *Supervisor) MindSeat(mind, id string, n int) (slot int, client string, 
 	if n < 0 {
 		n = 0
 	}
+	if n >= len(seat.slots) && seat.want > len(seat.slots) && n < seat.want {
+		n %= len(seat.slots) // a re-forming took slots it had: its calls share the ones it keeps
+	}
 	if n >= len(seat.slots) {
 		return -1, "", true, cerr(400, "slot_out_of_range", "attachment %s has %d slots (0 to %d); id_slot %d", id, len(seat.slots), len(seat.slots)-1, n)
 	}

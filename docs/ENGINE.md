@@ -2331,7 +2331,7 @@ says the shape (and slots busy, calls in the air, calls held) or re-forms it.
   "n_stream mismatch"), else its tokens are read again into the slot in the background once the door
   opens (a call to that slot waits behind it in the server's queue). Files of slots beyond the new
   count stay for a wider shape later. Files named the old way (`<model>-<ctx>-<i>.bin`) are laid back once.
-- When the slot count changes, every attachment's seat ends (`mind_stopped`); kept names stay by slot.
+- When the slot count changes, each attachment keeps its slots still there (slot i stays i; calls naming a lost one share those kept); one left with none ends (`mind_reshaped`).
 - A shape that does not fit puts the old one back (409, `put_back`, `why`).
 - The new shape is written into serve `--minds FILE` (`FILE.prev` the one before), so the next
   start lays it.

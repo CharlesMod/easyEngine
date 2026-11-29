@@ -139,6 +139,21 @@ func slotsNow(url string) []SlotNow {
 // Reshape is POST /engine/v1/minds/<name>/shape. It answers once the mind is ready again, in the
 // new shape or the old.
 func (s *Supervisor) Reshape(name string, in ShapeAsk) (out Reshaped, err error) {
+	return s.reformMind(name, in, "asked", false)
+}
+
+// ShapeNote is a mind's last re-forming, as GET /engine/v1/minds and the minds fact say it.
+type ShapeNote struct {
+	At      time.Time `json:"at"`
+	From    [2]int    `json:"from"`
+	To      [2]int    `json:"to"`
+	Why     string    `json:"why"`
+	Auto    bool      `json:"auto,omitempty"` // the engine chose it (a mind laid with "shape": "free")
+	PutBack bool      `json:"put_back,omitempty"`
+	TookS   float64   `json:"took_s"`
+}
+
+func (s *Supervisor) reformMind(name string, in ShapeAsk, why string, auto bool) (out Reshaped, err error) {
 	t0, last := time.Now(), time.Now()
 	out = Reshaped{To: [2]int{in.Slots, in.CtxPerSlot}, Saved: map[int]int{}}
 	step := func(n string) {
@@ -175,6 +190,32 @@ func (s *Supervisor) Reshape(name string, in ShapeAsk) (out Reshaped, err error)
 		out.Mind = Mind{Name: name, Path: ask.Path, Cards: ask.Cards, Phase: "stopped"}
 		return out, nil
 	}
+	s.minds.mu.Unlock()
+	// the fit before the stop: with the mind still up, the card's free memory plus what the mind
+	// holds there must take the new shape, else it is refused without an outage
+	if ans, ferr := s.Fit(context.Background(), next.FitAsk); ferr == nil {
+		cf := ans.Across
+		if len(ans.Alone) > 0 {
+			cf = &ans.Alone[0]
+		}
+		if cf != nil && cf.Fits != "yes" {
+			held, _ := s.cfg.Measure(context.Background(), m.Pid)
+			if len(m.Cards) != 1 || cf.NeedMiB > cf.FreeMiB+held {
+				step("fit")
+				out.PutBack, out.Why = true, fmt.Sprintf("the new shape does not fit, refused before the stop: needs %d MiB; free %d + the mind's own %d", cf.NeedMiB, cf.FreeMiB, held)
+				out.Mind = m.Mind
+				out.TookS = time.Since(t0).Seconds()
+				s.noteShape(name, out, why, auto)
+				return out, nil
+			}
+		}
+	}
+	step("fit")
+	s.minds.mu.Lock()
+	if s.minds.shaping[name] != nil || s.minds.m[name] != m || m.Phase != "ready" {
+		s.minds.mu.Unlock()
+		return out, &MindError{Status: 409, Code: "conflict", Msg: "the mind is being laid or re-formed already"}
+	}
 	if s.minds.shaping == nil {
 		s.minds.shaping = map[string]chan struct{}{}
 	}
@@ -185,6 +226,7 @@ func (s *Supervisor) Reshape(name string, in ShapeAsk) (out Reshaped, err error)
 		drained = make(chan struct{})
 		m.drained = drained
 	}
+	s.sendBackLocked(m) // calls waiting their turn wait for the new shape at the door instead
 	s.minds.mu.Unlock()
 	defer func() {
 		s.minds.mu.Lock()
@@ -193,7 +235,7 @@ func (s *Supervisor) Reshape(name string, in ShapeAsk) (out Reshaped, err error)
 		s.minds.mu.Unlock()
 		close(door)
 	}()
-	s.logf("mind %s: re-forming %d x %d -> %d x %d", name, out.From[0], out.From[1], in.Slots, in.CtxPerSlot)
+	s.logf("mind %s: re-forming %d x %d -> %d x %d (%s)", name, out.From[0], out.From[1], in.Slots, in.CtxPerSlot, why)
 	if drained != nil {
 		select {
 		case <-drained:
@@ -213,9 +255,8 @@ func (s *Supervisor) Reshape(name string, in ShapeAsk) (out Reshaped, err error)
 	if m.proc != nil {
 		m.proc.Stop(10 * time.Second) // the lifecycle's own grace before a kill
 	}
-	if in.Slots != out.From[0] { // the slots are others: every attachment's seat ends
-		s.endSeats(name)
-		s.resizeKept(name, in.Slots)
+	if in.Slots != out.From[0] { // attachments keep the slots that are still there
+		s.resizeSeats(name, in.Slots)
 	}
 	step("stop")
 	got, err := s.StartMind(context.Background(), next)
@@ -244,22 +285,80 @@ func (s *Supervisor) Reshape(name string, in ShapeAsk) (out Reshaped, err error)
 		out.Kept = s.keepShape(name, next)
 	}
 	out.Steps = append(out.Steps, got.Load...)
-	out.Mind = got
 	out.TookS = time.Since(t0).Seconds()
-	s.logf("mind %s: re-formed to %d x %d in %.2fs %v", name, got.Shape.Slots, got.Shape.CtxPerSlot, out.TookS, out.Steps)
+	out.Mind = s.noteShape(name, out, why, auto)
+	if out.Mind.Name == "" {
+		out.Mind = got
+	}
+	s.logf("mind %s: re-formed to %d x %d in %.2fs (%s) %v", name, got.Shape.Slots, got.Shape.CtxPerSlot, out.TookS, why, out.Steps)
 	return out, nil
 }
 
-// resizeKept keeps a mind's kept names across a change of its slot count (slot i stays slot i).
-func (s *Supervisor) resizeKept(name string, n int) {
-	var kept []string
-	b, err := os.ReadFile(filepath.Join(s.mindSlots(name), keptFile))
-	if err != nil || json.Unmarshal(b, &kept) != nil {
+// noteShape keeps a re-forming as the mind's last_shape and says it on the minds fact.
+func (s *Supervisor) noteShape(name string, out Reshaped, why string, auto bool) Mind {
+	n := &ShapeNote{At: time.Now(), From: out.From, To: out.To, Why: why, Auto: auto, PutBack: out.PutBack, TookS: out.TookS}
+	if out.PutBack {
+		n.Why = why + "; put back: " + out.Why
+	}
+	s.minds.mu.Lock()
+	if s.minds.notes == nil {
+		s.minds.notes = map[string]*ShapeNote{}
+	}
+	s.minds.notes[name] = n
+	var m Mind
+	if mr := s.minds.m[name]; mr != nil {
+		mr.LastShape = n
+		m = mr.Mind
+	}
+	s.minds.mu.Unlock()
+	if m.Name != "" {
+		s.say("minds", name, m)
+	}
+	return m
+}
+
+// resizeSeats keeps a mind's attachments across a change of its slot count: each keeps its slots
+// that are still there (slot i stays slot i), one left with none ends (mind_reshaped), and kept
+// names follow their slots.
+func (s *Supervisor) resizeSeats(name string, n int) {
+	r := &s.seats
+	r.mu.Lock()
+	ms := r.minds[name]
+	if ms == nil { // no attachment yet: only the kept names follow
+		r.mu.Unlock()
+		kept := make([]string, n)
+		copy(kept, s.keptNow(name))
+		s.saveKept(name, kept)
 		return
 	}
-	nk := make([]string, n)
-	copy(nk, kept)
-	s.saveKept(name, nk)
+	for id, seat := range ms.seats {
+		var keep []int
+		for _, e := range seat.slots {
+			if e < n {
+				keep = append(keep, e)
+			}
+		}
+		if len(keep) == 0 {
+			s.leaveSeatLocked(ms, id, "mind_reshaped")
+			continue
+		}
+		seat.slots = keep
+	}
+	owner, kept := make([]string, n), make([]string, n)
+	copy(owner, ms.owner)
+	copy(kept, ms.kept)
+	ms.owner, ms.kept = owner, kept
+	r.mu.Unlock()
+	s.saveKept(name, kept)
+}
+
+// keptNow is a mind's kept names as saved.
+func (s *Supervisor) keptNow(name string) []string {
+	var kept []string
+	if b, err := os.ReadFile(filepath.Join(s.mindSlots(name), keptFile)); err == nil {
+		json.Unmarshal(b, &kept)
+	}
+	return kept
 }
 
 // keepShape writes a re-formed mind's shape into serve --minds FILE (its other fields as they are),

@@ -60,6 +60,9 @@ type MindAsk struct {
 	// Lazy, in serve --minds, names a mind without laying it: it is started later by
 	// POST /engine/v1/minds {"name"} and stopped by DELETE, its entry kept.
 	Lazy bool `json:"lazy,omitempty"`
+	// Shape is "free" when the engine may re-form the mind by itself from the calls waiting
+	// (docs/ENGINE.md section 7o); "" or "fixed" keeps it as asked.
+	Shape string `json:"shape,omitempty"`
 }
 
 // Mind is one mind, as GET /engine/v1/minds says it.
@@ -92,7 +95,11 @@ type Mind struct {
 	Held     int       `json:"held,omitempty"`
 	SlotsNow []SlotNow `json:"slots_now,omitempty"`
 
-	profiles map[string]catalog.SamplerProfile
+	// LastShape is its last re-forming: from, to, why, and whether the engine chose it.
+	LastShape *ShapeNote `json:"last_shape,omitempty"`
+
+	profiles  map[string]catalog.SamplerProfile
+	projector bool
 }
 
 // Took is one step of a laying or a re-forming and how long it took.
@@ -123,6 +130,21 @@ type mindRun struct {
 	ready chan struct{} // closed once the phase leaves "starting"
 	// drained is closed when the last call in the air leaves, while a re-forming waits on it
 	drained chan struct{}
+	ask     MindAsk // what it was laid by (its shape: fixed or free)
+	// the door's order: calls admitted to the server (at most one a slot), calls waiting their
+	// turn, saved slots being read again (each gives way to a call), calls landed since laid
+	running int
+	queue   []*doorWaiter
+	rereads map[int]context.CancelFunc
+	landed  int
+	// for measuring it again after calls (its card memory grows at call time: pictures, batches)
+	seed     fit.Footprint
+	gpu      string
+	peakMiB  int
+	readyMiB int
+	recorded int  // the reading last kept in the book
+	autoing  bool // a re-forming the engine chose is under way
+	measured bool // a measuring is under way
 }
 
 type mindReg struct {
@@ -133,6 +155,9 @@ type mindReg struct {
 	shaping map[string]chan struct{}
 	held    map[string]int // calls waiting at a held door
 	file    string         // serve --minds FILE, where a re-formed shape is kept for the next start
+	growth  map[string]int // card memory a mind's calls were seen to add over its reading at ready, by book key
+	notes   map[string]*ShapeNote
+	seq     int
 }
 
 // Register names a mind without laying it (serve --minds, lazy).
@@ -186,6 +211,29 @@ func (s *Supervisor) calibrateMind(ctx context.Context, m Mind, seed fit.Footpri
 		return
 	}
 	key := s.mindKey(m.Path, gpu)
+	// read at ready, before any call: what calls add (a picture's encoding, larger batches) is
+	// kept beside it, as learned for this file on this card, else a projector's guess
+	s.minds.mu.Lock()
+	if mr := s.minds.m[m.Name]; mr != nil && mr.Pid == m.Pid {
+		mr.peakMiB, mr.readyMiB = max(mr.peakMiB, mib), mib
+	}
+	grow := s.minds.growth[key]
+	if m.projector {
+		grow = max(grow, projectorCallMiB)
+	}
+	if mr := s.minds.m[m.Name]; mr != nil && mr.Pid == m.Pid {
+		mr.recorded = mib + grow
+	}
+	s.minds.mu.Unlock()
+	s.calibrateAt(m, seed, key, gpu, mib+grow, fmt.Sprintf("%d at ready + %d at call time", mib, grow))
+}
+
+// projectorCallMiB is what a mind with a projector was seen to add at call time on a P40 (a
+// 26B with its F16 projector: 24026 MiB at ready, 24239 after a picture), until it is measured.
+const projectorCallMiB = 256
+
+// calibrateAt keeps a reading of a mind's card memory in the book.
+func (s *Supervisor) calibrateAt(m Mind, seed fit.Footprint, key, gpu string, mib int, what string) {
 	s.mu.Lock()
 	c, err := s.st.Book.Calibrate(key, seed, m.Shape.Shape, mib, time.Now())
 	s.mu.Unlock()
@@ -193,7 +241,7 @@ func (s *Supervisor) calibrateMind(ctx context.Context, m Mind, seed fit.Footpri
 		s.logf("mind %s: measured %d MiB, not recorded: %v", m.Name, mib, err)
 		return
 	}
-	s.logf("mind %s: measured %d MiB on %s, %s", m.Name, mib, gpu, c)
+	s.logf("mind %s: measured %d MiB on %s (%s), %s", m.Name, mib, gpu, what, c)
 	s.save()
 }
 
@@ -519,9 +567,12 @@ func (s *Supervisor) StartMind(ctx context.Context, a MindAsk) (Mind, error) {
 	if err != nil {
 		return Mind{}, err
 	}
-	mr := &mindRun{Mind: Mind{Name: a.Name, Model: ans.Model, Path: ans.Path, Cards: append([]int(nil), a.Cards...), Shape: shape,
+	s.minds.mu.Lock()
+	note := s.minds.notes[a.Name]
+	s.minds.mu.Unlock()
+	mr := &mindRun{ask: a, Mind: Mind{Name: a.Name, Model: ans.Model, Path: ans.Path, Cards: append([]int(nil), a.Cards...), Shape: shape,
 		Phase: "starting", Port: port, Started: time.Now(), Log: logPath,
-		Sampler: samplerID, Spec: spec, Notes: notes, NUMA: max(numaNode, 0), DefaultSampler: a.DefaultSampler, profiles: profiles}, ready: make(chan struct{})}
+		Sampler: samplerID, Spec: spec, Notes: notes, NUMA: max(numaNode, 0), DefaultSampler: a.DefaultSampler, profiles: profiles, projector: a.Projector != "", LastShape: note}, ready: make(chan struct{})}
 	url := fmt.Sprintf("http://127.0.0.1:%d", port)
 	var once sync.Once
 	settle := func(phase, why string) {
@@ -568,7 +619,7 @@ func (s *Supervisor) StartMind(ctx context.Context, a MindAsk) (Mind, error) {
 						s.minds.mu.Lock()
 						m := mr.Mind
 						s.minds.mu.Unlock()
-						s.layBackMind(m, url, slots)
+						refill := s.layBackMind(m, url, slots)
 						mark("laid back")
 						loadMu.Lock()
 						took := append(append([]Took(nil), load...), Took{"total", time.Since(t0).Seconds()})
@@ -577,6 +628,7 @@ func (s *Supervisor) StartMind(ctx context.Context, a MindAsk) (Mind, error) {
 						mr.Load = took
 						s.minds.mu.Unlock()
 						settle("ready", "")
+						go s.rereadSlots(mr, url, refill)
 					}
 				}
 			}()
@@ -625,6 +677,9 @@ func (s *Supervisor) StartMind(ctx context.Context, a MindAsk) (Mind, error) {
 			gpu = ad.Name
 		}
 		if seed, _, _, err := s.footprintFor(a.Model, a.Path, ans.KVType); err == nil {
+			s.minds.mu.Lock()
+			mr.seed, mr.gpu = seed, gpu
+			s.minds.mu.Unlock()
 			go s.calibrateMind(context.Background(), m, seed, gpu)
 		}
 	}
@@ -715,9 +770,9 @@ func numaNodeOf(pci string) (int, bool) {
 // layBackMind restores each slot of m from the file its last stop saved (a file of another model
 // or shape is not there, by its name), and starts the mind's cache health count with what each
 // slot holds now, or why a saved context is not there.
-func (s *Supervisor) layBackMind(m Mind, url, slots string) {
+func (s *Supervisor) layBackMind(m Mind, url, slots string) (refill map[int][]int32) {
 	held, lost := map[int]int{}, map[int]string{}
-	refill := map[int][]int32{}
+	refill = map[int][]int32{}
 	toks := slotTokens(slots)
 	for i := 0; i < m.Shape.Slots; i++ {
 		f := slotFile(m, i)
@@ -755,21 +810,7 @@ func (s *Supervisor) layBackMind(m Mind, url, slots string) {
 		}
 	}
 	s.healthLaid(m.Name, held, lost)
-	for i, t := range refill { // after the door opens: a call to that slot waits in the server's queue behind it
-		go func(i int, t []int32) {
-			t0 := time.Now()
-			body, _ := json.Marshal(map[string]any{"prompt": t, "n_predict": 1, "id_slot": i, "cache_prompt": true})
-			// Clock: a timeout on one call (the server's own, on this machine); a long slot reads for a while.
-			c := &http.Client{Timeout: 10 * time.Minute}
-			r, err := c.Post(url+"/completion", "application/json", strings.NewReader(string(body)))
-			if err != nil {
-				s.logf("mind %s: slot %d not read again: %v", m.Name, i, err)
-				return
-			}
-			r.Body.Close()
-			s.logf("mind %s: slot %d read again (%d tokens) in %.2fs: %s", m.Name, i, len(t), time.Since(t0).Seconds(), r.Status)
-		}(i, t)
-	}
+	return refill
 }
 
 // slotFileTokens reads the tokens at the head of a llama-server slot file (magic "ggsq", version,

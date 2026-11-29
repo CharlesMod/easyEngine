@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -120,11 +121,52 @@ func mindFail(w http.ResponseWriter, err error) {
 	writeJSON(w, me.Status, body)
 }
 
-// mindProxy sends /minds/<name>/<rest> to that mind's server as /<rest>.
+// mindProxy sends /minds/<name>/<rest> to that mind's server as /<rest>. A completion waits its
+// turn at the mind's door (one a slot, X-Easy-Priority first); one too long for a slot of a mind
+// laid with "shape": "free" re-forms the mind to wider slots and is sent again.
 func (a *API) mindProxy(w http.ResponseWriter, r *http.Request) {
 	rest := strings.TrimPrefix(r.URL.Path, "/minds/")
 	name, path, _ := strings.Cut(rest, "/")
-	// the door: a call to a mind being re-formed waits here, then is counted in the air
+	var body []byte
+	if r.Body != nil && r.Method == http.MethodPost {
+		body, _ = io.ReadAll(io.LimitReader(r.Body, maxSamplerBody))
+	}
+	widened := false
+	for {
+		if r.Method == http.MethodPost {
+			r.Body, r.ContentLength = io.NopCloser(bytes.NewReader(body)), int64(len(body))
+		}
+		o := a.mindOnce(w, r, name, path, !widened)
+		switch {
+		case o.again:
+			continue
+		case o.need > 0:
+			widened = true
+			if a.S.Widen(name, o.need) {
+				continue
+			}
+			for k, v := range o.head {
+				w.Header()[k] = v
+			}
+			w.WriteHeader(o.status)
+			w.Write(o.reply)
+		}
+		return
+	}
+}
+
+type mindTry struct {
+	again  bool // the mind began re-forming while the call waited its turn: to the door again
+	need   int  // the prompt's tokens, when it did not fit a slot and the mind may widen
+	status int
+	head   http.Header
+	reply  []byte
+}
+
+var errWiden = errors.New("the prompt does not fit a slot")
+
+func (a *API) mindOnce(w http.ResponseWriter, r *http.Request, name, path string, mayWiden bool) (o mindTry) {
+	// the door: a call to a mind being laid or re-formed waits here, then is counted in the air
 	base, leave, ok := a.S.MindEnter(r.Context(), name)
 	if !ok {
 		failCode(w, 404, "mind_unknown", "no mind of that name is ready (GET /engine/v1/minds)")
@@ -147,6 +189,8 @@ func (a *API) mindProxy(w http.ResponseWriter, r *http.Request) {
 	r2.Header.Del("Authorization")
 	att := strings.TrimSpace(r2.Header.Get(ClientHeader))
 	r2.Header.Del(ClientHeader) // the engine's word, not the model server's
+	prio := run.PriorityOf(r2.Header)
+	r2.Header.Del(run.PriorityHeader)
 	if len(att) > 64 {
 		att = "-"
 	}
@@ -160,10 +204,44 @@ func (a *API) mindProxy(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			return
 		}
+		release, again, ok := a.S.MindAdmit(r2.Context(), name, prio, askedSlot(r2))
+		if again {
+			o.again = true
+			return
+		}
+		if !ok {
+			return // the caller left while it waited
+		}
+		defer release()
 		r2.Header.Del("Accept-Encoding") // a compressed reply could not be read for its timings
-		p.ModifyResponse = a.tapHealth(nil, name, client, slot)
+		tap := a.tapHealth(nil, name, client, slot)
+		p.ModifyResponse = func(resp *http.Response) error {
+			if mayWiden && resp.StatusCode == http.StatusBadRequest {
+				b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+				resp.Body.Close()
+				var e struct {
+					Error struct {
+						Type   string `json:"type"`
+						Tokens int    `json:"n_prompt_tokens"`
+					} `json:"error"`
+				}
+				if json.Unmarshal(b, &e) == nil && e.Error.Type == "exceed_context_size_error" && e.Error.Tokens > 0 {
+					o.need, o.status, o.head, o.reply = e.Error.Tokens, resp.StatusCode, resp.Header.Clone(), b
+					return errWiden
+				}
+				resp.Body = io.NopCloser(bytes.NewReader(b))
+			}
+			return tap(resp)
+		}
+		p.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
+			if errors.Is(err, errWiden) {
+				return // answered by mindProxy: widened and sent again, or this reply
+			}
+			w.WriteHeader(http.StatusBadGateway)
+		}
 	}
 	p.ServeHTTP(w, r2)
+	return
 }
 
 // mindSampler applies X-Easy-Sampler on a mind's completion route as the main route does

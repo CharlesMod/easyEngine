@@ -106,6 +106,10 @@ type FitAsk struct {
 	Slots  int    `json:"slots,omitempty"`
 	KVType string `json:"kv_type,omitempty"`
 	Cards  []int  `json:"cards,omitempty"`
+	// MarginMiB is the card memory held back beside the shape, in place of the engine's own
+	// margin (max(512, 4% of the card)), for a caller that has measured its shape and packs a card
+	// tighter. 0 keeps the engine's.
+	MarginMiB int `json:"margin_mib,omitempty"`
 }
 
 // CardFit is the verdict on one set of cards: one card, or several split by layer.
@@ -207,7 +211,11 @@ func (s *Supervisor) Fit(ctx context.Context, a FitAsk) (FitAnswer, error) {
 		if !ok {
 			return fit.Room{}, false
 		}
-		return plan.RoomForRun(hw, sum, s.backendNow()), true
+		r := plan.RoomForRun(hw, sum, s.backendNow())
+		if a.MarginMiB > 0 {
+			r.Margin = a.MarginMiB
+		}
+		return r, true
 	}
 	ans := FitAnswer{Model: id, Path: path, Ctx: a.Ctx, Slots: a.Slots, KVType: a.KVType, Estimated: fp.Estimated, Basis: fit.Predicted, Alone: []CardFit{}}
 	sets := [][]int{}

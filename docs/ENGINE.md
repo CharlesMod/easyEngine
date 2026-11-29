@@ -2263,8 +2263,14 @@ machine or with the owner's key (a paired token is refused, `scope.go`) may:
   should come up with its models), one after another; one that cannot be laid is noted in status
   errors and the rest go on.
 
-What a mind does not do yet: yield to a game, take attachments or samplers, keep its prompt cache
-across a stop, or count in the engine's own plan beyond the memory it holds (the engine's mind sees
+A mind keeps its prompt cache across a stop: `DELETE minds/<name>` and the engine's own end save each
+slot (`--slot-save-path` under `contexts/minds/<name>/`, a file named by the model file, the context
+and the slot), and a mind laid again with the same file and context lays it back once ready. A
+mind on one card is measured once ready (its card memory read, `Config.Measure`) and the reading
+kept in the calibration book, keyed by the file's path and size, the card's name and the build; a
+later `fit` of that file on a card of that name is then `basis: measured`.
+
+What a mind does not do yet: yield to a game, take attachments or samplers, or count in the engine's own plan beyond the memory it holds (the engine's mind sees
 it as others on its card).
 
 ## 8. Game profile

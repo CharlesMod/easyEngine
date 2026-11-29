@@ -117,9 +117,12 @@ type CardFit struct {
 	Limit string `json:"limit,omitempty"`
 	// Shape is the shape it takes, with each card's share; Split says how it is laid out:
 	// "none" whole on one card, "cards" across cards, "processor" partly in host memory.
-	Shape   *fit.CardsShape `json:"shape,omitempty"`
-	NeedMiB int             `json:"need_mib,omitempty"` // with a "no": the card memory it would take
-	FreeMiB int             `json:"free_mib"`           // the card memory free for it on these cards
+	Shape *fit.CardsShape `json:"shape,omitempty"`
+	// Basis is "measured" where a mind of this file was laid on a card of this kind and its card
+	// memory read (single cards only), else "predicted".
+	Basis   fit.Basis `json:"basis,omitempty"`
+	NeedMiB int       `json:"need_mib,omitempty"` // with a "no": the card memory it would take
+	FreeMiB int       `json:"free_mib"`           // the card memory free for it on these cards
 }
 
 // FitAnswer is the answer to a FitAsk.
@@ -219,7 +222,7 @@ func (s *Supervisor) Fit(ctx context.Context, a FitAsk) (FitAnswer, error) {
 		}
 	}
 	for _, set := range sets {
-		cf := s.fitOn(fp, fitWants(a), set, room)
+		cf := s.fitOn(fp, fitWants(a), set, room, path)
 		if len(set) == 1 {
 			ans.Alone = append(ans.Alone, cf)
 		} else {
@@ -231,7 +234,7 @@ func (s *Supervisor) Fit(ctx context.Context, a FitAsk) (FitAnswer, error) {
 }
 
 // fitOn judges fp under w on the cards of set.
-func (s *Supervisor) fitOn(fp fit.Footprint, w fit.Wants, set []int, room func(int) (fit.Room, bool)) CardFit {
+func (s *Supervisor) fitOn(fp fit.Footprint, w fit.Wants, set []int, room func(int) (fit.Room, bool), path string) CardFit {
 	cf := CardFit{Cards: append([]int(nil), set...)}
 	var rooms []fit.Room
 	for _, i := range set {
@@ -245,8 +248,23 @@ func (s *Supervisor) fitOn(fp fit.Footprint, w fit.Wants, set []int, room func(i
 		}
 		rooms = append(rooms, r)
 	}
+	key := ""
+	if len(set) == 1 && path != "" {
+		// what a mind of this file measured on a card of this name (run/minds.go) is laid on the seed
+		key = s.mindKey(path, rooms[0].GPUName)
+		s.mu.Lock()
+		fp = s.st.Book.Footprint(key, fp)
+		s.mu.Unlock()
+	}
 	cs, err := fit.ChooseCards(fp, rooms, set, w)
+	if err == nil && key != "" {
+		s.mu.Lock()
+		cs.Shape = s.st.Book.Mark(key, cs.Shape)
+		s.mu.Unlock()
+		cs.Cards[0].VRAMMiB = cs.VRAMMiB
+	}
 	if err == nil {
+		cf.Basis = cs.VRAMBasis
 		cf.Fits, cf.Shape = "yes", &cs
 		cf.Why = "fits: " + cs.String()
 		return cf

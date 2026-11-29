@@ -931,6 +931,7 @@ func (s *Supervisor) Shutdown() {
 		lc()
 	}
 	s.stopAgent()
+	s.stopMinds() // each mind's cache kept for the next time it is laid (run/minds.go)
 	s.opMu.Lock()
 	// said before the stop: a request that arrives now is answered at once, never proxied to a
 	// server being stopped, and the held ones end (api answers "stopping" when the hub closes)

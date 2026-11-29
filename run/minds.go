@@ -86,6 +86,65 @@ func (r *mindReg) byCard() map[int][]string {
 
 var mindName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
 
+// mindKey is the calibration book's key for a model file on a card of one name: the file by its
+// path and size (a mind's file is not hashed), the card's name, and the build that runs minds.
+func (s *Supervisor) mindKey(path, gpu string) string {
+	size := int64(0)
+	if st, err := os.Stat(path); err == nil {
+		size = st.Size()
+	}
+	return fit.BookKey(fmt.Sprintf("file:%s:%d", path, size), gpu, "mind:"+filepath.Base(filepath.Dir(s.anyServer())))
+}
+
+// calibrateMind reads what a ready mind on one card holds there and keeps it in the book, so a
+// later fit of the same file on a card of that name is measured, not predicted.
+func (s *Supervisor) calibrateMind(ctx context.Context, m Mind, seed fit.Footprint, gpu string) {
+	if len(m.Cards) != 1 {
+		return // a split across cards is not calibrated: the book holds one card's reading
+	}
+	mib, err := s.cfg.Measure(ctx, m.Pid)
+	if err != nil || mib <= 0 {
+		return
+	}
+	key := s.mindKey(m.Path, gpu)
+	s.mu.Lock()
+	c, err := s.st.Book.Calibrate(key, seed, m.Shape.Shape, mib, time.Now())
+	s.mu.Unlock()
+	if err != nil {
+		s.logf("mind %s: measured %d MiB, not recorded: %v", m.Name, mib, err)
+		return
+	}
+	s.logf("mind %s: measured %d MiB on %s, %s", m.Name, mib, gpu, c)
+	s.save()
+}
+
+// mindSlots is where a mind's prompt cache is kept across a stop: one file a slot, named by the
+// model's file and the context, so a mind laid again with the same file and shape lays it back.
+func (s *Supervisor) mindSlots(name string) string {
+	return filepath.Join(s.dir, "contexts", "minds", name)
+}
+
+func slotFile(m Mind, slot int) string {
+	return fmt.Sprintf("%s-%d-%d.bin", strings.TrimSuffix(filepath.Base(m.Path), ".gguf"), m.Shape.CtxPerSlot, slot)
+}
+
+// slotCallMind asks a mind's server to save or restore one slot (llama-server's own
+// /slots/<id>?action=); it answers once the server has done it.
+func slotCallMind(url, action, file string, slot int) error {
+	body := strings.NewReader(fmt.Sprintf(`{"filename": %q}`, file))
+	// Clock: a timeout on one call (the server's own, on this machine); a large cache takes a while.
+	c := &http.Client{Timeout: 120 * time.Second}
+	r, err := c.Post(fmt.Sprintf("%s/slots/%d?action=%s", url, slot, action), "application/json", body)
+	if err != nil {
+		return err
+	}
+	r.Body.Close()
+	if r.StatusCode != 200 {
+		return fmt.Errorf("%s slot %d: %s", action, slot, r.Status)
+	}
+	return nil
+}
+
 // Minds is GET /engine/v1/minds.
 func (s *Supervisor) Minds() []Mind {
 	s.minds.mu.Lock()
@@ -181,6 +240,9 @@ func (s *Supervisor) StartMind(ctx context.Context, a MindAsk) (Mind, error) {
 	known := knownFlags(bin, s.cfg.ExtraEnv)
 	args, _ := BuildArgs(ans.Path, shape.Shape, "127.0.0.1", port, a.Name, known, nil)
 	args = append(args, fit.CardsArgs(shape)[len(fit.Args(shape.Shape)):]...)
+	slots := s.mindSlots(a.Name)
+	os.MkdirAll(slots, 0o755)
+	args = append(args, "--slot-save-path", slots+string(os.PathSeparator))
 	env := append(append([]string{}, s.cfg.ExtraEnv...), "CUDA_VISIBLE_DEVICES="+strings.Join(uuids, ","))
 	logPath := filepath.Join(s.dir, "logs", "mind-"+a.Name+".log")
 	os.MkdirAll(filepath.Dir(logPath), 0o755)
@@ -264,6 +326,29 @@ func (s *Supervisor) StartMind(ctx context.Context, a MindAsk) (Mind, error) {
 	case <-ctx.Done(): // the caller left; the mind goes on loading
 	}
 	s.minds.mu.Lock()
+	m := mr.Mind
+	s.minds.mu.Unlock()
+	if m.Phase == "ready" {
+		// the cache it kept at its last stop, laid back (a file of another shape or model is not there)
+		for i := 0; i < m.Shape.Slots; i++ {
+			f := slotFile(m, i)
+			if _, err := os.Stat(filepath.Join(slots, f)); err == nil {
+				if err := slotCallMind(url, "restore", f, i); err != nil {
+					s.logf("mind %s: %v", m.Name, err)
+				} else {
+					s.logf("mind %s: slot %d laid back from %s", m.Name, i, f)
+				}
+			}
+		}
+		gpu := ""
+		if ad, ok := adapterOf(pic.Adapters, m.Cards[0]); ok {
+			gpu = ad.Name
+		}
+		if seed, _, _, err := s.footprintFor(a.Model, a.Path, ans.KVType); err == nil {
+			go s.calibrateMind(context.Background(), m, seed, gpu)
+		}
+	}
+	s.minds.mu.Lock()
 	defer s.minds.mu.Unlock()
 	return mr.Mind, nil
 }
@@ -280,8 +365,23 @@ func (s *Supervisor) StopMind(name string) error {
 		return &MindError{Status: 404, Code: "mind_unknown", Msg: "no mind of that name"}
 	}
 	if m.proc != nil && !m.proc.Exited() {
+		if m.Phase == "ready" { // its prompt cache kept for the next time it is laid
+			url := fmt.Sprintf("http://127.0.0.1:%d", m.Port)
+			for i := 0; i < m.Shape.Slots; i++ {
+				if err := slotCallMind(url, "save", slotFile(m.Mind, i), i); err != nil {
+					s.logf("mind %s: %v", name, err)
+				}
+			}
+		}
 		m.proc.Stop(10 * time.Second) // the lifecycle's own grace before a kill
 	}
 	s.sayGone("minds", name)
 	return nil
+}
+
+// stopMinds stops every mind, keeping each one's cache, as the engine ends.
+func (s *Supervisor) stopMinds() {
+	for _, m := range s.Minds() {
+		s.StopMind(m.Name)
+	}
 }

@@ -354,8 +354,10 @@ func (s *Supervisor) StartMind(ctx context.Context, a MindAsk) (Mind, error) {
 		}
 		args = append(args, "--mmproj", a.Projector)
 	}
-	drafts := false // a drafter file is loaded only for a draft-* type: llama-server asserts on a
-	for _, t := range spec { // Gemma 4 drafter it was given without draft-mtp
+	// a drafter file is loaded only for a draft-* type: llama-server asserts on a Gemma 4
+	// drafter it was given without draft-mtp
+	drafts := false
+	for _, t := range spec {
 		drafts = drafts || strings.HasPrefix(t, "draft-")
 	}
 	if a.Draft != "" && !drafts {

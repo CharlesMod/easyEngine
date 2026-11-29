@@ -136,7 +136,7 @@ func (a *API) mindProxy(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
 			r.Body, r.ContentLength = io.NopCloser(bytes.NewReader(body)), int64(len(body))
 		}
-		o := a.mindOnce(w, r, name, path, !widened)
+		o := a.mindOnce(w, r, name, path, !widened, body)
 		switch {
 		case o.again:
 			continue
@@ -165,7 +165,7 @@ type mindTry struct {
 
 var errWiden = errors.New("the prompt does not fit a slot")
 
-func (a *API) mindOnce(w http.ResponseWriter, r *http.Request, name, path string, mayWiden bool) (o mindTry) {
+func (a *API) mindOnce(w http.ResponseWriter, r *http.Request, name, path string, mayWiden bool, body []byte) (o mindTry) {
 	// the door: a call to a mind being laid or re-formed waits here, then is counted in the air
 	base, leave, ok := a.S.MindEnter(r.Context(), name)
 	if !ok {
@@ -204,7 +204,7 @@ func (a *API) mindOnce(w http.ResponseWriter, r *http.Request, name, path string
 		if !ok {
 			return
 		}
-		release, again, ok := a.S.MindAdmit(r2.Context(), name, prio, askedSlot(r2))
+		release, again, ok := a.S.MindAdmit(r2.Context(), name, prio, askedSlot(r2), run.EstimateTokens(body))
 		if again {
 			o.again = true
 			return

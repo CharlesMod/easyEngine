@@ -19,6 +19,7 @@ import (
 
 type doorWaiter struct {
 	prio, seq int
+	est       int       // the prompt's tokens, as guessed from its body
 	in        chan bool // true: admitted; false: the mind is re-formed, go back to the door
 }
 
@@ -28,7 +29,8 @@ const PriorityHeader = "X-Easy-Priority"
 // MindAdmit waits for a completion's turn at a mind's server. slot is the server slot it names
 // (-1: none). again is true when the mind began re-forming while it waited: the caller leaves and
 // comes back through MindEnter. release is called when the call has landed.
-func (s *Supervisor) MindAdmit(ctx context.Context, name string, prio, slot int) (release func(), again, ok bool) {
+// est is the call's prompt in tokens as guessed from its body (EstimateTokens).
+func (s *Supervisor) MindAdmit(ctx context.Context, name string, prio, slot, est int) (release func(), again, ok bool) {
 	s.minds.mu.Lock()
 	mr := s.minds.m[name]
 	if mr == nil || mr.Phase != "ready" {
@@ -40,11 +42,13 @@ func (s *Supervisor) MindAdmit(ctx context.Context, name string, prio, slot int)
 		delete(mr.rereads, slot)
 	}
 	var w *doorWaiter
+	s.minds.seq++
+	id := s.minds.seq
 	if mr.running < mr.Shape.Slots && len(mr.queue) == 0 {
 		s.admitLocked(mr)
+		mr.inAir[id] = est
 	} else {
-		s.minds.seq++
-		w = &doorWaiter{prio: prio, seq: s.minds.seq, in: make(chan bool, 1)}
+		w = &doorWaiter{prio: prio, seq: id, est: est, in: make(chan bool, 1)}
 		mr.queue = append(mr.queue, w)
 		sort.SliceStable(mr.queue, func(i, j int) bool {
 			if mr.queue[i].prio != mr.queue[j].prio {
@@ -75,6 +79,7 @@ func (s *Supervisor) MindAdmit(ctx context.Context, name string, prio, slot int)
 			case in := <-w.in: // admitted as it left: give the turn on
 				if in {
 					mr.running--
+					delete(mr.inAir, id)
 					s.admitNextLocked(mr)
 				}
 			default:
@@ -93,7 +98,9 @@ func (s *Supervisor) MindAdmit(ctx context.Context, name string, prio, slot int)
 		done = true
 		mr.running--
 		mr.landed++
+		delete(mr.inAir, id)
 		s.admitNextLocked(mr)
+		s.narrowLocked(mr)                       // a landing can leave the calls waiting room in a narrower shape
 		if mr.landed <= 8 || mr.landed%64 == 0 { // what calls add to its card memory, read again
 			s.remeasureLocked(mr)
 		}
@@ -117,6 +124,7 @@ func (s *Supervisor) admitNextLocked(mr *mindRun) {
 		w := mr.queue[0]
 		mr.queue = mr.queue[1:]
 		s.admitLocked(mr)
+		mr.inAir[w.seq] = w.est
 		w.in <- true
 	}
 	mr.Held = len(mr.queue)
@@ -218,27 +226,61 @@ func (s *Supervisor) remeasureLocked(mr *mindRun) {
 // headroom is the room a slot keeps over the widest prompt it is shaped for.
 func headroom(n int) int { return max(n/4, 2048) }
 
-// narrowLocked: a free mind with as many calls waiting as it has slots, every slot busy, and at
-// least a slot's worth of calls landed since it was laid, is re-formed to twice the slots of half
-// the room, while the widest prompt it holds still fits half a slot with head room.
+// narrowLocked, for a free mind with calls waiting and every slot busy, after a call has landed
+// since it was last laid: back to the shape it was given when it is wider than that now, else (as
+// many waiting as it has slots) twice the slots of half the room, up to 16. What must fit a
+// narrower slot with head room is the widest prompt of the calls in the air or waiting (guessed
+// from their bodies), not a kept cache: a kept cache too long for the new slots is let go. Each
+// time the calls would have it narrow but a rule holds it back, one log line says which.
 func (s *Supervisor) narrowLocked(mr *mindRun) {
-	if mr.ask.Shape != "free" || len(mr.queue) < mr.Shape.Slots || mr.landed < mr.Shape.Slots || s.minds.shaping[mr.Name] != nil {
+	if len(mr.queue) == 0 || mr.running < mr.Shape.Slots {
 		return
 	}
-	slots := mr.Shape.Slots * 2
-	if slots > 16 {
+	given := s.minds.given[mr.Name]
+	total := mr.Shape.Slots * mr.Shape.CtxPerSlot
+	slots, back := mr.Shape.Slots*2, false
+	if given[0] > mr.Shape.Slots && given[0]*given[1] <= total { // widened for a call: drift back
+		slots, back = given[0], true
+	} else if len(mr.queue) < mr.Shape.Slots {
 		return
 	}
-	ctx := (mr.Shape.Slots * mr.Shape.CtxPerSlot / slots) / 256 * 256
-	widest := s.widestPrompt(mr.Name)
-	if ctx < widest+headroom(widest) {
+	ctx := (total / slots) / 256 * 256
+	if back {
+		ctx = given[1]
+	}
+	widest := 0
+	for _, n := range mr.inAir {
+		widest = max(widest, n)
+	}
+	for _, w := range mr.queue {
+		widest = max(widest, w.est)
+	}
+	hold := ""
+	switch {
+	case mr.ask.Shape != "free":
+		hold = "its shape is fixed"
+	case s.minds.shaping[mr.Name] != nil || mr.autoing:
+		hold = "a laying or re-forming is under way"
+	case slots > 16:
+		hold = "it has 16 slots already"
+	case mr.landed < 1:
+		hold = "no call has landed since it was laid (no re-forming twice for one wave of calls)"
+	case ctx < widest+headroom(widest):
+		hold = fmt.Sprintf("a call of about %d tokens is in the air or waiting: it would not fit a slot of %d with head room", widest, ctx)
+	}
+	if hold != "" {
+		if hold != mr.held {
+			mr.held = hold
+			s.logf("mind %s: not narrowed to %d x %d with %d calls waiting: %s", mr.Name, slots, ctx, len(mr.queue), hold)
+		}
 		return
 	}
-	if mr.autoing {
-		return
-	}
+	mr.held = ""
 	mr.autoing = true
-	why := fmt.Sprintf("%d calls waiting with all %d slots busy; the widest prompt held is %d tokens", len(mr.queue), mr.Shape.Slots, widest)
+	why := fmt.Sprintf("%d calls waiting with all %d slots busy; the widest call in the air or waiting is about %d tokens", len(mr.queue), mr.Shape.Slots, widest)
+	if back {
+		why = "back toward the shape it was given: " + why
+	}
 	go func() {
 		s.autoShape(mr.Name, slots, ctx, why)
 		s.minds.mu.Lock()
@@ -255,12 +297,16 @@ func (s *Supervisor) Widen(name string, need int) bool {
 	mr := s.minds.m[name]
 	if mr == nil || mr.ask.Shape != "free" {
 		s.minds.mu.Unlock()
+		if mr != nil {
+			s.logf("mind %s: not widened for a call of %d tokens: its shape is fixed", name, need)
+		}
 		return false
 	}
 	total := mr.Shape.Slots * mr.Shape.CtxPerSlot
 	slots := total / (need + headroom(need))
 	if slots < 1 || slots >= mr.Shape.Slots {
 		s.minds.mu.Unlock()
+		s.logf("mind %s: not widened for a call of %d tokens: one slot of all its room (%d) would not hold it with head room", name, need, total)
 		return false
 	}
 	ctx := (total / slots) / 256 * 256
@@ -268,23 +314,6 @@ func (s *Supervisor) Widen(name string, need int) bool {
 	s.minds.mu.Unlock()
 	r, err := s.autoShape(name, slots, ctx, why)
 	return err == nil && !r.PutBack
-}
-
-// widestPrompt is the widest prompt a mind's slots held at their last calls (cache health).
-func (s *Supervisor) widestPrompt(name string) int {
-	h := &s.health
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	w := 0
-	if mc := h.minds[name]; mc != nil {
-		for _, f := range mc.Slots {
-			w = max(w, f.LastPrompt)
-		}
-		for _, h := range mc.held { // what was laid back, before any call
-			w = max(w, h.tokens)
-		}
-	}
-	return w
 }
 
 // autoShape is a re-forming the engine chose: said in its log and on the minds fact (last_shape).
@@ -297,4 +326,25 @@ func (s *Supervisor) autoShape(name string, slots, ctx int, why string) (Reshape
 func PriorityOf(h http.Header) int {
 	n, _ := strconv.Atoi(strings.TrimSpace(h.Get(PriorityHeader)))
 	return n
+}
+
+// EstimateTokens guesses a completion body's prompt in tokens: its text at four bytes a token
+// (prose runs about four; head room covers the rest), each picture as 512, the base64 of a picture not counted.
+func EstimateTokens(body []byte) int {
+	text, pics := len(body), 0
+	for i := 0; ; {
+		k := strings.Index(string(body[i:]), "data:")
+		if k < 0 {
+			break
+		}
+		i += k
+		e := strings.IndexByte(string(body[i:]), '"')
+		if e < 0 {
+			break
+		}
+		text -= e
+		pics++
+		i += e
+	}
+	return text/4 + pics*512
 }

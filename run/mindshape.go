@@ -180,6 +180,7 @@ func (s *Supervisor) reformMind(name string, in ShapeAsk, why string, auto bool)
 		return out, &MindError{Status: 409, Code: "conflict", Msg: "the mind is being laid or re-formed already"}
 	}
 	out.From = [2]int{ask.Slots, ask.Ctx}
+
 	next := ask
 	next.Slots, next.Ctx, next.Lazy = in.Slots, in.CtxPerSlot, false
 	if !laid || m.Phase != "ready" { // not running: its next laying takes the shape
@@ -197,6 +198,10 @@ func (s *Supervisor) reformMind(name string, in ShapeAsk, why string, auto bool)
 		cf := ans.Across
 		if len(ans.Alone) > 0 {
 			cf = &ans.Alone[0]
+		}
+		if cf != nil && cf.Fits == "yes" {
+			pre := ans
+			next.pre = &pre // it fits with the mind still up: not asked again after the stop
 		}
 		if cf != nil && cf.Fits != "yes" {
 			held, _ := s.cfg.Measure(context.Background(), m.Pid)
@@ -283,6 +288,14 @@ func (s *Supervisor) reformMind(name string, in ShapeAsk, why string, auto bool)
 		}
 	} else {
 		out.Kept = s.keepShape(name, next)
+		if !auto { // a shape asked is the one a free mind drifts back to
+			s.minds.mu.Lock()
+			if s.minds.given == nil {
+				s.minds.given = map[string][2]int{}
+			}
+			s.minds.given[name] = [2]int{in.Slots, in.CtxPerSlot}
+			s.minds.mu.Unlock()
+		}
 	}
 	out.Steps = append(out.Steps, got.Load...)
 	out.TookS = time.Since(t0).Seconds()

@@ -22,6 +22,7 @@ import (
 	"github.com/CharlesMod/easyEngine/core/gguf"
 	"github.com/CharlesMod/easyEngine/host"
 	"github.com/CharlesMod/easyEngine/lifecycle"
+	"github.com/CharlesMod/easyEngine/probe/gpusense"
 )
 
 // Minds are models laid on cards a caller chooses (docs/ENGINE.md section 7m), each its own
@@ -63,6 +64,19 @@ type MindAsk struct {
 	// Shape is "free" when the engine may re-form the mind by itself from the calls waiting
 	// (docs/ENGINE.md section 7o); "" or "fixed" keeps it as asked.
 	Shape string `json:"shape,omitempty"`
+
+	pre *FitAnswer // a re-forming's fit, asked before the stop: not asked again
+}
+
+// Register names a mind without laying it (serve --minds, lazy).
+func (s *Supervisor) Register(a MindAsk) {
+	a.pre = nil
+	s.minds.mu.Lock()
+	defer s.minds.mu.Unlock()
+	if s.minds.asks == nil {
+		s.minds.asks = map[string]MindAsk{}
+	}
+	s.minds.asks[a.Name] = a
 }
 
 // Mind is one mind, as GET /engine/v1/minds says it.
@@ -142,9 +156,11 @@ type mindRun struct {
 	gpu      string
 	peakMiB  int
 	readyMiB int
-	recorded int  // the reading last kept in the book
-	autoing  bool // a re-forming the engine chose is under way
-	measured bool // a measuring is under way
+	recorded int         // the reading last kept in the book
+	autoing  bool        // a re-forming the engine chose is under way
+	held     string      // the rule that last held a narrowing back, said once
+	inAir    map[int]int // the guessed prompt tokens of each admitted call
+	measured bool        // a measuring is under way
 }
 
 type mindReg struct {
@@ -158,16 +174,9 @@ type mindReg struct {
 	growth  map[string]int // card memory a mind's calls were seen to add over its reading at ready, by book key
 	notes   map[string]*ShapeNote
 	seq     int
-}
-
-// Register names a mind without laying it (serve --minds, lazy).
-func (s *Supervisor) Register(a MindAsk) {
-	s.minds.mu.Lock()
-	defer s.minds.mu.Unlock()
-	if s.minds.asks == nil {
-		s.minds.asks = map[string]MindAsk{}
-	}
-	s.minds.asks[a.Name] = a
+	pic     gpusense.Picture // the cards' ids and buses, read once
+	havePic bool
+	given   map[string][2]int // the shape a mind was last given (laid or asked): slots, ctx; a free mind drifts back to it
 }
 
 func (r *mindReg) byCard() map[int][]string {
@@ -428,7 +437,13 @@ func (s *Supervisor) StartMind(ctx context.Context, a MindAsk) (Mind, error) {
 		return Mind{}, &MindError{Status: 409, Code: "conflict", Msg: "a mind of that name runs: stop it first"}
 	}
 	s.minds.mu.Unlock()
-	ans, err := s.Fit(ctx, a.FitAsk)
+	var ans FitAnswer
+	var err error
+	if a.pre != nil {
+		ans = *a.pre
+	} else {
+		ans, err = s.Fit(ctx, a.FitAsk)
+	}
 	if err != nil {
 		if errors.Is(err, ErrNoFitModel) {
 			return Mind{}, &MindError{Status: 404, Code: "model_unknown", Msg: err.Error()}
@@ -450,9 +465,18 @@ func (s *Supervisor) StartMind(ctx context.Context, a MindAsk) (Mind, error) {
 	if bin == "" {
 		return Mind{}, &MindError{Status: 409, Code: "no_backend", Msg: "no llama.cpp build is installed"}
 	}
-	pic, _, _, err := s.cardsNow(ctx)
-	if err != nil {
-		return Mind{}, err
+	// the cards' ids and buses do not change while the engine runs: the picture of the last
+	// laying serves (a nvidia-smi and /proc reading costs seconds on a busy machine)
+	s.minds.mu.Lock()
+	pic, havePic := s.minds.pic, s.minds.havePic
+	s.minds.mu.Unlock()
+	if !havePic {
+		if pic, _, _, err = s.cardsNow(ctx); err != nil {
+			return Mind{}, err
+		}
+		s.minds.mu.Lock()
+		s.minds.pic, s.minds.havePic = pic, true
+		s.minds.mu.Unlock()
 	}
 	var uuids []string
 	for _, c := range a.Cards {
@@ -570,7 +594,13 @@ func (s *Supervisor) StartMind(ctx context.Context, a MindAsk) (Mind, error) {
 	s.minds.mu.Lock()
 	note := s.minds.notes[a.Name]
 	s.minds.mu.Unlock()
-	mr := &mindRun{ask: a, Mind: Mind{Name: a.Name, Model: ans.Model, Path: ans.Path, Cards: append([]int(nil), a.Cards...), Shape: shape,
+	if s.minds.given == nil {
+		s.minds.given = map[string][2]int{}
+	}
+	if _, ok := s.minds.given[a.Name]; !ok {
+		s.minds.given[a.Name] = [2]int{a.Slots, a.Ctx}
+	}
+	mr := &mindRun{ask: a, inAir: map[int]int{}, Mind: Mind{Name: a.Name, Model: ans.Model, Path: ans.Path, Cards: append([]int(nil), a.Cards...), Shape: shape,
 		Phase: "starting", Port: port, Started: time.Now(), Log: logPath,
 		Sampler: samplerID, Spec: spec, Notes: notes, NUMA: max(numaNode, 0), DefaultSampler: a.DefaultSampler, profiles: profiles, projector: a.Projector != "", LastShape: note}, ready: make(chan struct{})}
 	url := fmt.Sprintf("http://127.0.0.1:%d", port)

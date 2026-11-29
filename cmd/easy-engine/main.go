@@ -499,6 +499,17 @@ func cmdShape(args []string) int {
 				}
 			}
 			fmt.Printf("%s: %s, %d slots of %d tokens, %d busy, %d in the air, %d held\n", m.Name, m.Phase, m.Shape.Slots, m.Shape.CtxPerSlot, busy, m.InFlight, m.Held)
+			if n := m.LastShape; n != nil {
+				by := "asked"
+				if n.Auto {
+					by = "by itself"
+				}
+				back := ""
+				if n.PutBack {
+					back = ", put back"
+				}
+				fmt.Printf("last re-formed %s: %d x %d -> %d x %d %s%s, in %.1fs: %s\n", n.At.Format("15:04:05"), n.From[0], n.From[1], n.To[0], n.To[1], by, back, n.TookS, n.Why)
+			}
 			return 0
 		}
 		fmt.Fprintln(os.Stderr, "easy-engine: no mind of that name")

@@ -42,6 +42,9 @@ type MindAsk struct {
 	// Samplers are the mind's sampler profiles by name (official at launch; X-Easy-Sampler picks
 	// one per call), for a file no catalogue model matches, or over the catalogue's own.
 	Samplers map[string]catalog.SamplerProfile `json:"samplers,omitempty"`
+	// DefaultSampler is the profile a call that names none gets (X-Easy-Sampler absent);
+	// "" keeps the engine's default for its clients, rp.
+	DefaultSampler string `json:"default_sampler,omitempty"`
 	// Args are more llama-server flags, laid after the engine's own (such as the draft's cache
 	// type, -ctkd q4_0 -ctvd q4_0).
 	Args []string `json:"args,omitempty"`
@@ -75,6 +78,8 @@ type Mind struct {
 	Spec    []string `json:"spec,omitempty"` // the --spec-type it runs with
 	Notes   []string `json:"notes,omitempty"`
 	NUMA    int      `json:"numa_node,omitempty"`
+	// DefaultSampler is the profile a call naming none gets.
+	DefaultSampler string `json:"default_sampler,omitempty"`
 
 	profiles map[string]catalog.SamplerProfile
 }
@@ -385,7 +390,7 @@ func (s *Supervisor) StartMind(ctx context.Context, a MindAsk) (Mind, error) {
 	}
 	mr := &mindRun{Mind: Mind{Name: a.Name, Model: ans.Model, Path: ans.Path, Cards: append([]int(nil), a.Cards...), Shape: shape,
 		Phase: "starting", Port: port, Started: time.Now(), Log: logPath,
-		Sampler: samplerID, Spec: spec, Notes: notes, NUMA: max(numaNode, 0), profiles: profiles}, ready: make(chan struct{})}
+		Sampler: samplerID, Spec: spec, Notes: notes, NUMA: max(numaNode, 0), DefaultSampler: a.DefaultSampler, profiles: profiles}, ready: make(chan struct{})}
 	url := fmt.Sprintf("http://127.0.0.1:%d", port)
 	var once sync.Once
 	settle := func(phase, why string) {
@@ -521,14 +526,15 @@ func (s *Supervisor) stopMinds() {
 }
 
 // MindSampler is a ready mind's sampler profiles, for X-Easy-Sampler on its route.
-func (s *Supervisor) MindSampler(name string) (map[string]catalog.SamplerProfile, string) {
+func (s *Supervisor) MindSampler(name string) (profiles map[string]catalog.SamplerProfile, policy, dflt string) {
+	policy = s.Sampler().Policy
 	s.minds.mu.Lock()
 	defer s.minds.mu.Unlock()
 	m, ok := s.minds.m[name]
 	if !ok {
-		return nil, ""
+		return nil, policy, ""
 	}
-	return m.profiles, s.Sampler().Policy
+	return m.profiles, policy, m.DefaultSampler
 }
 
 // hasMTP reports whether a GGUF file carries a multi-token prediction head: its

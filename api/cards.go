@@ -140,7 +140,7 @@ func (a *API) mindSampler(w http.ResponseWriter, r *http.Request, name string) b
 		set("none;not-a-completion")
 		return true
 	}
-	profiles, policy := a.S.MindSampler(name)
+	profiles, policy, dflt := a.S.MindSampler(name)
 	if policy == run.PolicyOff {
 		set("none;off")
 		return true
@@ -150,6 +150,9 @@ func (a *API) mindSampler(w http.ResponseWriter, r *http.Request, name string) b
 		return true
 	}
 	pick := asked
+	if pick == "" {
+		pick = dflt // the mind's own default (official for the Hive's minds), else rp as for every client
+	}
 	if pick == "" {
 		pick = catalog.ProfileRP
 	}

@@ -474,6 +474,10 @@ func Serve(ctx context.Context, o Options) (Result, error) {
 	if len(o.Minds) > 0 {
 		go func() {
 			for _, m := range o.Minds {
+				if m.Lazy {
+					sup.Register(m)
+					continue
+				}
 				if got, err := sup.StartMind(ctx, m); err != nil {
 					sup.Note(fmt.Sprintf("mind %s not laid: %v", m.Name, err))
 				} else if got.Phase != "ready" {

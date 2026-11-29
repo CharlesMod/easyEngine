@@ -39,6 +39,18 @@ type MindAsk struct {
 	NUMA bool `json:"numa,omitempty"`
 	// Threads is the server's -t; 0 leaves llama-server's own.
 	Threads int `json:"threads,omitempty"`
+	// Samplers are the mind's sampler profiles by name (official at launch; X-Easy-Sampler picks
+	// one per call), for a file no catalogue model matches, or over the catalogue's own.
+	Samplers map[string]catalog.SamplerProfile `json:"samplers,omitempty"`
+	// Args are more llama-server flags, laid after the engine's own (such as the draft's cache
+	// type, -ctkd q4_0 -ctvd q4_0).
+	Args []string `json:"args,omitempty"`
+	// Draft is a drafter model file for draft-mtp or draft-simple (llama-server
+	// --spec-draft-model): a model whose MTP head is a file of its own (Gemma 4), or a small draft model.
+	Draft string `json:"draft,omitempty"`
+	// Lazy, in serve --minds, names a mind without laying it: it is started later by
+	// POST /engine/v1/minds {"name"} and stopped by DELETE, its entry kept.
+	Lazy bool `json:"lazy,omitempty"`
 }
 
 // Mind is one mind, as GET /engine/v1/minds says it.
@@ -81,8 +93,19 @@ type mindRun struct {
 }
 
 type mindReg struct {
-	mu sync.Mutex
-	m  map[string]*mindRun
+	mu   sync.Mutex
+	m    map[string]*mindRun
+	asks map[string]MindAsk // every mind named, laid or not: POST {"name"} lays one again
+}
+
+// Register names a mind without laying it (serve --minds, lazy).
+func (s *Supervisor) Register(a MindAsk) {
+	s.minds.mu.Lock()
+	defer s.minds.mu.Unlock()
+	if s.minds.asks == nil {
+		s.minds.asks = map[string]MindAsk{}
+	}
+	s.minds.asks[a.Name] = a
 }
 
 func (r *mindReg) byCard() map[int][]string {
@@ -172,6 +195,11 @@ func (s *Supervisor) Minds() []Mind {
 	for _, m := range s.minds.m {
 		out = append(out, m.Mind)
 	}
+	for n, a := range s.minds.asks {
+		if _, ok := s.minds.m[n]; !ok {
+			out = append(out, Mind{Name: n, Model: a.Model, Path: a.Path, Cards: a.Cards, Phase: "stopped"})
+		}
+	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
 }
@@ -206,9 +234,19 @@ func (s *Supervisor) StartMind(ctx context.Context, a MindAsk) (Mind, error) {
 	if !mindName.MatchString(a.Name) {
 		return Mind{}, &MindError{Status: 400, Code: "bad_request", Msg: "a mind's name is 1 to 32 of a-z, 0-9 and -"}
 	}
+	if a.Model == "" && a.Path == "" { // a mind named before: laid as it was named
+		s.minds.mu.Lock()
+		known, ok := s.minds.asks[a.Name]
+		s.minds.mu.Unlock()
+		if !ok {
+			return Mind{}, &MindError{Status: 404, Code: "mind_unknown", Msg: "no mind of that name was named: give its model or path"}
+		}
+		a = known
+	}
 	if len(a.Cards) == 0 {
 		return Mind{}, &MindError{Status: 400, Code: "bad_request", Msg: "name the cards to lay the mind on (cards)"}
 	}
+	s.Register(a)
 	s.minds.mu.Lock()
 	if s.minds.m == nil {
 		s.minds.m = map[string]*mindRun{}
@@ -270,6 +308,22 @@ func (s *Supervisor) StartMind(ctx context.Context, a MindAsk) (Mind, error) {
 			}
 		}
 	}
+	if len(a.Samplers) > 0 { // the mind's own profiles, over the catalogue's
+		merged := map[string]catalog.SamplerProfile{}
+		for k, v := range profiles {
+			merged[k] = v
+		}
+		for k, v := range a.Samplers {
+			merged[k] = v
+		}
+		profiles = merged
+		if samplerID == "" {
+			samplerID = "own"
+		}
+		if p, ok := profiles[catalog.ProfileOfficial]; ok {
+			official = &p
+		}
+	}
 	if samplerID == "" {
 		notes = append(notes, "no catalogue model matches the file's name: no sampler at launch, X-Easy-Sampler passes through")
 	}
@@ -277,8 +331,8 @@ func (s *Supervisor) StartMind(ctx context.Context, a MindAsk) (Mind, error) {
 	args = append(args, fit.CardsArgs(shape)[len(fit.Args(shape.Shape)):]...)
 	var spec []string
 	for _, t := range a.Spec {
-		if t == "draft-mtp" && !hasMTP(ans.Path) {
-			notes = append(notes, "draft-mtp left out: the file has no MTP head (no nextn_predict_layers)")
+		if t == "draft-mtp" && a.Draft == "" && !hasMTP(ans.Path) {
+			notes = append(notes, "draft-mtp left out: the file has no MTP head (no nextn_predict_layers) and no drafter file is named (draft)")
 			continue
 		}
 		spec = append(spec, t)
@@ -286,9 +340,16 @@ func (s *Supervisor) StartMind(ctx context.Context, a MindAsk) (Mind, error) {
 	if len(spec) > 0 {
 		args = append(args, "--spec-type", strings.Join(spec, ","))
 	}
+	if a.Draft != "" {
+		if _, err := os.Stat(a.Draft); err != nil {
+			return Mind{}, &MindError{Status: 409, Code: "draft_unknown", Msg: "the drafter file is not there: " + err.Error()}
+		}
+		args = append(args, "--spec-draft-model", a.Draft)
+	}
 	if a.Threads > 0 {
 		args = append(args, "-t", fmt.Sprint(a.Threads))
 	}
+	args = append(args, a.Args...)
 	launchBin, numaNode := bin, -1
 	if a.NUMA {
 		if ad, ok := adapterOf(pic.Adapters, a.Cards[0]); ok {

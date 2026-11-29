@@ -57,7 +57,7 @@ func (a *API) cardsRoute(w http.ResponseWriter, r *http.Request, ctx context.Con
 			writeJSON(w, 200, map[string]any{"minds": a.S.Minds()})
 		case "POST":
 			var in run.MindAsk
-			if err := decode(r, &in); err != nil || (in.Model == "") == (in.Path == "") {
+			if err := decode(r, &in); err != nil || (in.Model != "" && in.Path != "") {
 				failCode(w, 400, "bad_request", "body must be {\"name\": n, \"model\": id | \"path\": file, \"ctx_per_slot\": n, \"slots\": n, \"kv_type\": t, \"cards\": [index, ...]}")
 				return true
 			}

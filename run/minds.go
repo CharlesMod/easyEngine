@@ -48,6 +48,9 @@ type MindAsk struct {
 	// Draft is a drafter model file for draft-mtp or draft-simple (llama-server
 	// --spec-draft-model): a model whose MTP head is a file of its own (Gemma 4), or a small draft model.
 	Draft string `json:"draft,omitempty"`
+	// Projector is a vision projector file (llama-server --mmproj), so the mind reads pictures in
+	// its chat (image_url parts). Its card memory is not in the fit; the card must hold it beside.
+	Projector string `json:"projector,omitempty"`
 	// Lazy, in serve --minds, names a mind without laying it: it is started later by
 	// POST /engine/v1/minds {"name"} and stopped by DELETE, its entry kept.
 	Lazy bool `json:"lazy,omitempty"`
@@ -339,6 +342,12 @@ func (s *Supervisor) StartMind(ctx context.Context, a MindAsk) (Mind, error) {
 	}
 	if len(spec) > 0 {
 		args = append(args, "--spec-type", strings.Join(spec, ","))
+	}
+	if a.Projector != "" {
+		if _, err := os.Stat(a.Projector); err != nil {
+			return Mind{}, &MindError{Status: 409, Code: "projector_unknown", Msg: "the projector file is not there: " + err.Error()}
+		}
+		args = append(args, "--mmproj", a.Projector)
 	}
 	if a.Draft != "" {
 		if _, err := os.Stat(a.Draft); err != nil {

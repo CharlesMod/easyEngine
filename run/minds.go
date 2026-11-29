@@ -410,6 +410,11 @@ func (s *Supervisor) StartMind(ctx context.Context, a MindAsk) (Mind, error) {
 		if !listening {
 			return
 		}
+		select { // up (or ended): no more asking
+		case <-mr.ready:
+			return
+		default:
+		}
 		select { // one /health a line at most, and only while none is asked
 		case asking <- struct{}{}:
 			go func() {
@@ -420,6 +425,12 @@ func (s *Supervisor) StartMind(ctx context.Context, a MindAsk) (Mind, error) {
 					r.Body.Close()
 					if r.StatusCode == 200 {
 						quiet.Stop()
+						// the cache it kept at its last stop is laid back before the mind is
+						// served, so a first call finds its prefix there
+						s.minds.mu.Lock()
+						m := mr.Mind
+						s.minds.mu.Unlock()
+						s.layBackMind(m, url, slots)
 						settle("ready", "")
 					}
 				}
@@ -463,17 +474,6 @@ func (s *Supervisor) StartMind(ctx context.Context, a MindAsk) (Mind, error) {
 	m := mr.Mind
 	s.minds.mu.Unlock()
 	if m.Phase == "ready" {
-		// the cache it kept at its last stop, laid back (a file of another shape or model is not there)
-		for i := 0; i < m.Shape.Slots; i++ {
-			f := slotFile(m, i)
-			if _, err := os.Stat(filepath.Join(slots, f)); err == nil {
-				if err := slotCallMind(url, "restore", f, i); err != nil {
-					s.logf("mind %s: %v", m.Name, err)
-				} else {
-					s.logf("mind %s: slot %d laid back from %s", m.Name, i, f)
-				}
-			}
-		}
 		gpu := ""
 		if ad, ok := adapterOf(pic.Adapters, m.Cards[0]); ok {
 			gpu = ad.Name
@@ -566,4 +566,20 @@ func numaNodeOf(pci string) (int, bool) {
 		return 0, false
 	}
 	return n, true
+}
+
+// layBackMind restores each slot of m from the file its last stop saved (a file of another model
+// or shape is not there, by its name).
+func (s *Supervisor) layBackMind(m Mind, url, slots string) {
+	for i := 0; i < m.Shape.Slots; i++ {
+		f := slotFile(m, i)
+		if _, err := os.Stat(filepath.Join(slots, f)); err != nil {
+			continue
+		}
+		if err := slotCallMind(url, "restore", f, i); err != nil {
+			s.logf("mind %s: %v", m.Name, err)
+		} else {
+			s.logf("mind %s: slot %d laid back from %s", m.Name, i, f)
+		}
+	}
 }

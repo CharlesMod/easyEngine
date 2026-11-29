@@ -2259,6 +2259,9 @@ machine or with the owner's key (a paired token is refused, `scope.go`) may:
   (the server's own routes: `/minds/a/v1/chat/completions`). `GET /engine/v1/minds` lists them;
   `DELETE /engine/v1/minds/<name>` stops one. The fact `minds` (keyed by name) says each change.
   A mind uses the installed llama.cpp build, else any build unpacked under `backends/`.
+  `serve --minds FILE` lays a JSON list of such asks once the engine listens (a service that
+  should come up with its models), one after another; one that cannot be laid is noted in status
+  errors and the rest go on.
 
 What a mind does not do yet: yield to a game, take attachments or samplers, keep its prompt cache
 across a stop, or count in the engine's own plan beyond the memory it holds (the engine's mind sees

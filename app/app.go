@@ -53,6 +53,9 @@ type Options struct {
 	Yield *run.YieldConfig
 	// Started is called once the engine listens (not when it attached to another).
 	Started func(port int)
+	// Minds are laid once the engine listens (serve --minds FILE; docs/ENGINE.md section 7m), each
+	// on its own cards, one after another; a mind that cannot be laid is logged and the rest go on.
+	Minds []run.MindAsk
 
 	// Resident is the app (easy-engine app): the engine never ends with its clients. The model
 	// waits unloaded for a connection (an attach or a request), and when the last attached
@@ -468,6 +471,17 @@ func Serve(ctx context.Context, o Options) (Result, error) {
 	an.apply(sup.Discovery(), info())
 	defer an.close()
 	sup.Run()
+	if len(o.Minds) > 0 {
+		go func() {
+			for _, m := range o.Minds {
+				if got, err := sup.StartMind(ctx, m); err != nil {
+					sup.Note(fmt.Sprintf("mind %s not laid: %v", m.Name, err))
+				} else if got.Phase != "ready" {
+					sup.Note(fmt.Sprintf("mind %s did not come up: %s", got.Name, got.Why))
+				}
+			}
+		}()
+	}
 	if o.Started != nil {
 		o.Started(port)
 	}

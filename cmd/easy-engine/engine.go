@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
@@ -76,6 +77,7 @@ func runEngine(args []string, kind launch, implicit bool) int {
 	}
 	fs := newFlags(name)
 	profile := fs.String("profile", "", "game profile file")
+	mindsFile := fs.String("minds", "", "a JSON list of minds to lay once the engine listens: [{name, path | model, ctx_per_slot, slots, kv_type, cards}] (docs/ENGINE.md section 7m)")
 	port := fs.Int("port", ifApp(appMode, conf.Listen.Port, 0), "control API port (default 47480)")
 	host := fs.String("host", ifApp(appMode, conf.Listen.Host, "127.0.0.1"), "listen address (beyond loopback every request needs the bearer token: easy-engine token)")
 	open := fs.Bool("open", ifApp(appMode, conf.Listen.Open, false), "with a non-loopback --host: no token at all (anyone who can reach the port can use the engine)")
@@ -131,7 +133,19 @@ func runEngine(args []string, kind launch, implicit bool) int {
 		yc = &run.YieldConfig{Except: splitList(*yieldExcept), Ignore: splitList(*yieldIgnore), MinNewMiB: *yieldMin}
 		yc.Policy.Floor, yc.Policy.Grace, yc.Policy.Steady, yc.Policy.Strict = *yieldFloor, *yieldGrace, *yieldSteady, *yieldStrict
 	}
+	var minds []run.MindAsk
+	if *mindsFile != "" {
+		b, err := os.ReadFile(*mindsFile)
+		if err == nil {
+			err = json.Unmarshal(b, &minds)
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "easy-engine: --minds:", err)
+			return 2
+		}
+	}
 	o := app.Options{
+		Minds:       minds,
 		Yield:       yc,
 		ProfilePath: *profile, ParentPIDs: parents, Host: *host, Port: *port,
 		Linger: *linger, LingerSet: lingerSet, Version: version, Open: *open, Vision: *vision,

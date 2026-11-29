@@ -265,10 +265,10 @@ func (s *Supervisor) fitOn(fp fit.Footprint, w fit.Wants, set []int, room func(i
 	if nerr == nil {
 		cf.NeedMiB = int(need) + int(float64(len(set)-1)*fit.CardOverhead(fp, w.Slots*w.CtxFloor))
 	}
-	where := fmt.Sprintf("card %d", set[0])
+	where := fmt.Sprintf("card %d has", set[0])
 	if len(set) > 1 {
-		where = fmt.Sprintf("%d cards", len(set))
+		where = fmt.Sprintf("%d cards have", len(set))
 	}
-	cf.Why, cf.Limit = fmt.Sprintf("needs %d MiB at %d x %d; %s has %d free", cf.NeedMiB, w.Slots, w.CtxFloor, where, cf.FreeMiB), "vram"
+	cf.Why, cf.Limit = fmt.Sprintf("needs %d MiB at %d x %d; %s %d free", cf.NeedMiB, w.Slots, w.CtxFloor, where, cf.FreeMiB), "vram"
 	return cf
 }

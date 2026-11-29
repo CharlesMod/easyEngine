@@ -2231,6 +2231,39 @@ media ones, `common/arg.cpp` `set_env` lines):
 `LLAMA_ARG_MEDIA_ALLOW_PRIVATE_URLS` 3696, and `LLAMA_MEDIA_MARKER`
 (`server-common.cpp` 200; it has no flag).
 
+### 7m. More than one card
+
+A machine with two or more cards can use each of them. The engine's own mind is as it was: one
+card, chosen as section 4 says, its clients, its yield, its routes. Beside it, a caller on this
+machine or with the owner's key (a paired token is refused, `scope.go`) may:
+
+- `GET /engine/v1/cards`: each discrete card: `index`, `name`, `uuid`, `pci`, `total_mib`,
+  `used_mib`, `free_mib` (what a model may take now: the total less others, the host's share and
+  the margin, as the plan counts them), `reserve`, `engine` (the engine's own mind's card),
+  `minds` (the minds laid on it) and `processes`; and `engine_card`.
+- `POST /engine/v1/fit {model: catalogue id | path: absolute GGUF path, ctx_per_slot, slots,
+  kv_type, cards}`: whether the model fits at that context, whole on each card alone (`alone`)
+  and across all the cards (`across`), or on the cards named. Each verdict is `{cards, fits: yes|no,
+  why, limit, shape, need_mib, free_mib}`; `shape.split` says the layout plainly: `none` (whole on
+  one card), `cards` (across cards, layer by layer: llama.cpp `--split-mode layer`), `processor`
+  (part in host memory). A split's `shape.cards` gives each card's share and predicted MiB. The
+  figures are predicted (`basis`): a split across cards is priced as the one-card shape spread by
+  each card's budget, each card paying its own fixed part, scratch and compute buffer
+  (`fit.ChooseCards`, `fit.CardOverhead`).
+- `POST /engine/v1/minds {name, model | path, ctx_per_slot, slots, kv_type, cards}`: lays the model
+  on those cards as its own llama-server, held to them (`CUDA_VISIBLE_DEVICES` the cards' UUIDs in
+  order; one card `--split-mode none`, several `--split-mode layer --tensor-split` by share,
+  `--main-gpu 0`). The answer comes once the server is ready (its own lines, then `/health`) or has
+  ended: `{name, model, path, cards, shape, phase: ready|ended, why, pid, port, started, log}`. A
+  mind that would not fit is refused 409 `too_big` with its `fit`. Served at `/minds/<name>/...`
+  (the server's own routes: `/minds/a/v1/chat/completions`). `GET /engine/v1/minds` lists them;
+  `DELETE /engine/v1/minds/<name>` stops one. The fact `minds` (keyed by name) says each change.
+  A mind uses the installed llama.cpp build, else any build unpacked under `backends/`.
+
+What a mind does not do yet: yield to a game, take attachments or samplers, keep its prompt cache
+across a stop, or count in the engine's own plan beyond the memory it holds (the engine's mind sees
+it as others on its card).
+
 ## 8. Game profile
 
 Written by the game's mod, passed with `--profile`. Game-agnostic fields only:

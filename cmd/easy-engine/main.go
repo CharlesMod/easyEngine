@@ -61,6 +61,7 @@ func usage() {
   easy-engine probe
   easy-engine plan    [--profile F]
   easy-engine gpu     [--profile F] [--host-pid N] [--json]
+  easy-engine yield-look   (once, as JSON: what the yield sees on this machine)
   easy-engine install --model ID [--yes]
   easy-engine import  PATH
   easy-engine status | stop
@@ -110,6 +111,8 @@ func realMain() int {
 		code = cmdPlan(args)
 	case "gpu":
 		code = cmdGPU(args)
+	case "yield-look":
+		code = cmdYieldLook()
 	case "install":
 		code = cmdInstall(args)
 	case "import":

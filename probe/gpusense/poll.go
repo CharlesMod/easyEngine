@@ -58,6 +58,8 @@ func Procs(ctx context.Context, s probe.Sources, as []Adapter) ([]Process, map[s
 			procs[i].Name = names[pid]
 		}
 		return procs, src
+	case "darwin":
+		return darwinProcs(ctx, s, as, src), src
 	}
 	src["procs"] = "not available on " + goos
 	return nil, src

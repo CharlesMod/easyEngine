@@ -903,6 +903,19 @@ newcomer's first allocations come out of free memory. Signals 1 and 2 come befor
 allocation. Nothing here can hold the allocation itself. That would take a Vulkan layer or an
 eBPF probe on the driver's allocation ioctl, and neither is built.
 
+**Windows and macOS, what is read.** `easy-engine yield-look` prints once, as JSON, what the OS
+layer sees on a machine. Windows: no device-open event; the 1 s level reads the GPU Process
+Memory counters per process and adapter (1 MiB resolution, newcomers at `--yield-min-mib`), and
+`Under` walks parent pids from a process snapshot, so the engine's llama-server is not counted.
+macOS (Apple silicon, unified memory, no root): no per-process GPU memory exists, and no event.
+The 1 s level runs `ioreg` twice: the GPU's clients (`AGXDeviceUserClient`,
+`IOGPUDeviceUserClient`; each `IOUserClientCreator` is "pid N, name") give one row per client at
+0 MiB, so a process that opened the GPU is a newcomer (an opener); and the accelerator's
+`In use system memory` gives one row, pid -1 "others on the GPU", for the whole GPU (bytes,
+kept in whole MiB). The engine's own share is inside that row; the baseline absorbs it, and
+growth beyond `--yield-floor-mib` (128) counts as another application. Launchers (Steam's
+registry) stay as before: Windows on the registry change, macOS on registry.vdf's change.
+
 **Baseline.** This is what holds the card when the watch starts, when nothing of the engine's
 is loaded, and again after each resume. A process whose pid changes under the same name, at no
 more memory than before, keeps its place in the baseline. Never counted: the engine and its

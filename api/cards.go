@@ -1,13 +1,18 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"strconv"
 	"strings"
 
+	"github.com/CharlesMod/easyEngine/catalog"
+	"github.com/CharlesMod/easyEngine/internal/legacy"
 	"github.com/CharlesMod/easyEngine/run"
 )
 
@@ -111,10 +116,70 @@ func (a *API) mindProxy(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500, err.Error())
 		return
 	}
-	p := httputil.NewSingleHostReverseProxy(u)
-	p.FlushInterval = -1 // a streamed reply is passed on as it comes
 	r2 := r.Clone(r.Context())
 	r2.URL.Path = "/" + path
 	r2.Header.Del("Authorization")
+	if !a.mindSampler(w, r2, name) {
+		return
+	}
+	p := httputil.NewSingleHostReverseProxy(u)
+	p.FlushInterval = -1 // a streamed reply is passed on as it comes
 	p.ServeHTTP(w, r2)
+}
+
+// mindSampler applies X-Easy-Sampler on a mind's completion route as the main route does
+// (applySampler): the named profile of the catalogue model the mind is (official, rp, structured;
+// none named is rp), under the engine's sampler policy, said in X-Easy-Sampler-Applied. False
+// after it answered 400 itself.
+func (a *API) mindSampler(w http.ResponseWriter, r *http.Request, name string) bool {
+	asked := strings.ToLower(strings.TrimSpace(legacy.HeaderOr(r.Header, SamplerHeader, legacy.SamplerHeader)))
+	r.Header.Del(SamplerHeader)
+	legacy.StripRequest(r.Header)
+	set := func(v string) { legacy.SetApplied(w.Header(), AppliedHeader, v) }
+	if r.Method != http.MethodPost || !completionPath(r.URL.Path) {
+		set("none;not-a-completion")
+		return true
+	}
+	profiles, policy := a.S.MindSampler(name)
+	if policy == run.PolicyOff {
+		set("none;off")
+		return true
+	}
+	if len(profiles) == 0 {
+		set("none;" + policy + ";unknown-model")
+		return true
+	}
+	pick := asked
+	if pick == "" {
+		pick = catalog.ProfileRP
+	}
+	prof, ok := profiles[pick]
+	if !ok {
+		pick = catalog.ProfileRP
+		if prof, ok = profiles[pick]; !ok {
+			pick = catalog.ProfileOfficial
+			prof, ok = profiles[pick]
+		}
+	}
+	if !ok || r.Body == nil {
+		set("none;" + policy + ";no-profile")
+		return true
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxSamplerBody))
+	r.Body.Close()
+	if err != nil {
+		fail(w, http.StatusBadRequest, "could not read the request body: "+err.Error())
+		return false
+	}
+	if out, changed := RewriteSampler(body, policy, prof); changed {
+		body = out
+		set(pick + ";" + policy)
+	} else {
+		set("none;" + policy + ";body-not-json")
+	}
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	r.ContentLength = int64(len(body))
+	r.Header.Set("Content-Length", strconv.Itoa(len(body)))
+	r.TransferEncoding = nil
+	return true
 }

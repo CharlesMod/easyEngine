@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -13,7 +14,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/CharlesMod/easyEngine/catalog"
 	"github.com/CharlesMod/easyEngine/core/fit"
+	"github.com/CharlesMod/easyEngine/core/gguf"
 	"github.com/CharlesMod/easyEngine/host"
 	"github.com/CharlesMod/easyEngine/lifecycle"
 )
@@ -28,6 +31,14 @@ import (
 type MindAsk struct {
 	Name string `json:"name"`
 	FitAsk
+	// Spec is the server's speculative decoding (--spec-type): ngram-mod, draft-mtp, ... A
+	// draft-mtp on a file with no MTP head (<arch>.nextn_predict_layers) is left out, and said.
+	Spec []string `json:"spec,omitempty"`
+	// NUMA binds the server's threads and memory to the first card's own NUMA node (numactl),
+	// where the machine has more than one node and numactl is installed.
+	NUMA bool `json:"numa,omitempty"`
+	// Threads is the server's -t; 0 leaves llama-server's own.
+	Threads int `json:"threads,omitempty"`
 }
 
 // Mind is one mind, as GET /engine/v1/minds says it.
@@ -43,6 +54,14 @@ type Mind struct {
 	Port    int            `json:"port,omitempty"`
 	Started time.Time      `json:"started"`
 	Log     string         `json:"log"`
+	// Sampler is the catalogue model whose sampler profiles the mind takes (its official one at
+	// launch; X-Easy-Sampler on a call picks official, rp or structured); "" when none matches.
+	Sampler string   `json:"sampler,omitempty"`
+	Spec    []string `json:"spec,omitempty"` // the --spec-type it runs with
+	Notes   []string `json:"notes,omitempty"`
+	NUMA    int      `json:"numa_node,omitempty"`
+
+	profiles map[string]catalog.SamplerProfile
 }
 
 // MindError is a refusal of a mind, with the fit that refused it where there is one.
@@ -238,12 +257,56 @@ func (s *Supervisor) StartMind(ctx context.Context, a MindAsk) (Mind, error) {
 	}
 	shape := *cf.Shape
 	known := knownFlags(bin, s.cfg.ExtraEnv)
-	args, _ := BuildArgs(ans.Path, shape.Shape, "127.0.0.1", port, a.Name, known, nil)
+	// the catalogue model the file is, by its name: its official sampler at launch, its profiles per call
+	var notes []string
+	var samplerID string
+	var profiles map[string]catalog.SamplerProfile
+	var official *catalog.SamplerProfile
+	if cat, err := s.catalog(); err == nil {
+		if cm, ok := cat.ModelByName(filepath.Base(ans.Path)); ok && len(cm.Sampler) > 0 {
+			samplerID, profiles = cm.ID, cm.Sampler
+			if p, ok := cm.Sampler[catalog.ProfileOfficial]; ok {
+				official = &p
+			}
+		}
+	}
+	if samplerID == "" {
+		notes = append(notes, "no catalogue model matches the file's name: no sampler at launch, X-Easy-Sampler passes through")
+	}
+	args, _ := BuildArgs(ans.Path, shape.Shape, "127.0.0.1", port, a.Name, known, official)
 	args = append(args, fit.CardsArgs(shape)[len(fit.Args(shape.Shape)):]...)
+	var spec []string
+	for _, t := range a.Spec {
+		if t == "draft-mtp" && !hasMTP(ans.Path) {
+			notes = append(notes, "draft-mtp left out: the file has no MTP head (no nextn_predict_layers)")
+			continue
+		}
+		spec = append(spec, t)
+	}
+	if len(spec) > 0 {
+		args = append(args, "--spec-type", strings.Join(spec, ","))
+	}
+	if a.Threads > 0 {
+		args = append(args, "-t", fmt.Sprint(a.Threads))
+	}
+	launchBin, numaNode := bin, -1
+	if a.NUMA {
+		if ad, ok := adapterOf(pic.Adapters, a.Cards[0]); ok {
+			if n, ok := numaNodeOf(ad.PCI); ok {
+				if nb, err := exec.LookPath("numactl"); err == nil {
+					numaNode = n
+					args = append([]string{fmt.Sprintf("--cpunodebind=%d", n), fmt.Sprintf("--membind=%d", n), bin}, args...)
+					launchBin = nb
+				} else {
+					notes = append(notes, "numa asked, but numactl is not installed")
+				}
+			}
+		}
+	}
 	slots := s.mindSlots(a.Name)
 	os.MkdirAll(slots, 0o755)
 	args = append(args, "--slot-save-path", slots+string(os.PathSeparator))
-	env := append(append([]string{}, s.cfg.ExtraEnv...), "CUDA_VISIBLE_DEVICES="+strings.Join(uuids, ","))
+	env := append(append([]string{}, s.cfg.ExtraEnv...), "CUDA_DEVICE_ORDER=PCI_BUS_ID", "CUDA_VISIBLE_DEVICES="+strings.Join(uuids, ","))
 	logPath := filepath.Join(s.dir, "logs", "mind-"+a.Name+".log")
 	os.MkdirAll(filepath.Dir(logPath), 0o755)
 	sink, err := lifecycle.OpenLog(logPath)
@@ -251,7 +314,8 @@ func (s *Supervisor) StartMind(ctx context.Context, a MindAsk) (Mind, error) {
 		return Mind{}, err
 	}
 	mr := &mindRun{Mind: Mind{Name: a.Name, Model: ans.Model, Path: ans.Path, Cards: append([]int(nil), a.Cards...), Shape: shape,
-		Phase: "starting", Port: port, Started: time.Now(), Log: logPath}, ready: make(chan struct{})}
+		Phase: "starting", Port: port, Started: time.Now(), Log: logPath,
+		Sampler: samplerID, Spec: spec, Notes: notes, NUMA: max(numaNode, 0), profiles: profiles}, ready: make(chan struct{})}
 	url := fmt.Sprintf("http://127.0.0.1:%d", port)
 	var once sync.Once
 	settle := func(phase, why string) {
@@ -293,8 +357,8 @@ func (s *Supervisor) StartMind(ctx context.Context, a MindAsk) (Mind, error) {
 		default:
 		}
 	})
-	s.logf("mind %s: CUDA_VISIBLE_DEVICES=%s %s %s", a.Name, strings.Join(uuids, ","), bin, strings.Join(args, " "))
-	proc, err := s.cfg.Group.Launch(lifecycle.Spec{Name: "llama-server", Path: bin, Args: args, Dir: filepath.Dir(bin), Env: llamaEnv(bin, env), Log: sink})
+	s.logf("mind %s: CUDA_VISIBLE_DEVICES=%s %s %s", a.Name, strings.Join(uuids, ","), launchBin, strings.Join(args, " "))
+	proc, err := s.cfg.Group.Launch(lifecycle.Spec{Name: "llama-server", Path: launchBin, Args: args, Dir: filepath.Dir(bin), Env: llamaEnv(bin, env), Log: sink})
 	if err != nil {
 		quiet.Stop()
 		sink.Close()
@@ -384,4 +448,52 @@ func (s *Supervisor) stopMinds() {
 	for _, m := range s.Minds() {
 		s.StopMind(m.Name)
 	}
+}
+
+// MindSampler is a ready mind's sampler profiles, for X-Easy-Sampler on its route.
+func (s *Supervisor) MindSampler(name string) (map[string]catalog.SamplerProfile, string) {
+	s.minds.mu.Lock()
+	defer s.minds.mu.Unlock()
+	m, ok := s.minds.m[name]
+	if !ok {
+		return nil, ""
+	}
+	return m.profiles, s.Sampler().Policy
+}
+
+// hasMTP reports whether a GGUF file carries a multi-token prediction head: its
+// <arch>.nextn_predict_layers above 0 (how llama.cpp is told a head is there, for draft-mtp).
+func hasMTP(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	g, err := gguf.ReadHeader(f, st.Size(), false)
+	if err != nil {
+		return false
+	}
+	n, _ := g.Meta[g.Meta["general.architecture"].Str+".nextn_predict_layers"].Int()
+	return n > 0
+}
+
+// numaNodeOf is the NUMA node a PCI device sits on (Linux: /sys/bus/pci/devices/<bus id>/numa_node);
+// false where the machine has one node or does not say.
+func numaNodeOf(pci string) (int, bool) {
+	if pci == "" {
+		return 0, false
+	}
+	b, err := os.ReadFile(filepath.Join("/sys/bus/pci/devices", strings.ToLower(pci), "numa_node"))
+	if err != nil {
+		return 0, false
+	}
+	var n int
+	if _, err := fmt.Sscan(strings.TrimSpace(string(b)), &n); err != nil || n < 0 {
+		return 0, false
+	}
+	return n, true
 }

@@ -49,8 +49,8 @@ func (o *otherOS) Under(pid, anc int) bool {
 	}
 	return false
 }
-func (o *otherOS) Adapter(string)                        {}
-func (o *otherOS) Close()                                {}
+func (o *otherOS) Adapter(string) {}
+func (o *otherOS) Close()         {}
 
 // Watch is the change of registry.vdf, where Steam keeps RunningAppID.
 func (o *otherOS) Watch() Words {

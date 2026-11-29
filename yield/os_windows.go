@@ -78,8 +78,8 @@ func (o *windowsOS) Under(pid, anc int) bool {
 	}
 	return false
 }
-func (o *windowsOS) Adapter(string)                        {}
-func (o *windowsOS) Close()                                {}
+func (o *windowsOS) Adapter(string) {}
+func (o *windowsOS) Close()         {}
 
 // AppID reads the steam_appid.txt next to the process's executable ("" when there is none or
 // the process cannot be opened).

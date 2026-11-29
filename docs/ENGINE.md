@@ -2335,6 +2335,21 @@ says the shape (and slots busy, calls in the air, calls held) or re-forms it.
 - A shape that does not fit puts the old one back (409, `put_back`, `why`).
 - The new shape is written into serve `--minds FILE` (`FILE.prev` the one before), so the next
   start lays it.
+- The fit is asked before the stop: a shape that needs more than the card's free memory plus what
+  the mind holds is refused at once, with no outage.
+- The door's order: completions go to the server at most one a slot; the rest wait at the door,
+  lowest `X-Easy-Priority` first (none: 0), then first come. A saved slot read again after a
+  slot-count change gives way to any call that needs its slot (the reading is cancelled).
+- A mind laid with `"shape": "free"` is re-formed by the engine itself: (wider) a completion the
+  server refuses as longer than a slot (exceed_context_size_error) re-forms the mind to the most
+  slots of the same total room that hold it with head room (max(n/4, 2048)), and is sent again;
+  (narrower) when as many calls wait as there are slots, every slot busy, and at least a slot's
+  worth of calls have landed since the last laying, it goes to twice the slots of half the room
+  (at most 16), only while the widest prompt held fits half with head room. Each is in the log
+  and the mind's `last_shape {at, from, to, why, auto, put_back, took_s}` on the minds fact.
+- A mind's card memory is read at ready, again after its first calls and every 64th: the book
+  keeps the highest, and a ready reading carries what calls were seen to add (at least 256 MiB
+  for a mind with a projector), so a fit packed by margin_mib leaves room for a picture.
 - The answer: `{mind, from, to, put_back, why, held, cut_off, drain_bound_s, saved, kept, steps:
   [{step, s}], took_s}`; each laying's steps are also `load` on the mind in `GET /engine/v1/minds`,
   beside `in_flight`, `held` and `slots_now: [{id, busy}]`.

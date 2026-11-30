@@ -176,10 +176,11 @@ type mindReg struct {
 	seq     int
 	pic     gpusense.Picture // the cards' ids and buses, read once
 	havePic bool
+	given   map[string][2]int // the shape a mind was last given (laid or asked): slots, ctx; a free mind drifts back to it
+
 	// away: the minds gave way to another program (mindyield.go); nothing
 	// but their coming back lays them until it is false again
 	away bool
-	given   map[string][2]int // the shape a mind was last given (laid or asked): slots, ctx; a free mind drifts back to it
 }
 
 func (r *mindReg) byCard() map[int][]string {

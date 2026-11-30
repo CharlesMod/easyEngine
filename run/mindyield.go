@@ -87,11 +87,11 @@ func (s *Supervisor) mindYieldLoop() {
 	t := time.NewTicker(every)
 	defer t.Stop()
 	var (
-		base       = -1  // GPU in use when the minds were last all ready
-		memBase    int   // the free level then
-		othersBase int   // with the minds away: what the others held before
-		oursMiB    int   // what the minds held on the GPU, read across their stop
-		oursPct    int   // and of the memory, read across their stop
+		base       = -1 // GPU in use when the minds were last all ready
+		memBase    int  // the free level then
+		othersBase int  // with the minds away: what the others held before
+		oursMiB    int  // what the minds held on the GPU, read across their stop
+		oursPct    int  // and so of the memory, in points of the free level
 		away       []string
 		since      time.Time // the readings have said "back" since
 		strikes    int
@@ -117,9 +117,13 @@ func (s *Supervisor) mindYieldLoop() {
 			}
 			if base < 0 {
 				base, memBase = r.inUse, r.freePct
-				s.logf("yield (minds): watching; %s; gives way at pressure critical, at %d%% free or under, or %d MiB more on the GPU",
-					r, memBase-memDrop, gpuFloor)
-				continue
+				if r.pressure < 4 {
+					s.logf("yield (minds): watching; %s; gives way at pressure critical, at %d%% free or under, or %d MiB more on the GPU",
+						r, memBase-memDrop, gpuFloor)
+					continue
+				}
+				// laid into critical pressure: these readings stand for what the minds came back to,
+				// and the pressure itself makes them give way (below)
 			}
 			why := ""
 			switch {
@@ -144,7 +148,11 @@ func (s *Supervisor) mindYieldLoop() {
 			}
 			after := s.readMindYield(ctx)
 			oursMiB = max(r.inUse-after.inUse, 0)
-			oursPct = max(after.freePct-r.freePct, 0)
+			// the minds' share of the memory is what they wired for the GPU (weights, cache): the
+			// free level lags a stop by seconds, and the others move it meanwhile
+			if hw, err := s.Hardware(ctx, false); err == nil && hw.RAMTotalMiB > 0 {
+				oursPct = oursMiB * 100 / hw.RAMTotalMiB
+			}
 			othersBase = base - oursMiB
 			away, since = running, time.Time{}
 			s.logf("yield (minds): gave way in %.1f s; the minds held %d MiB of the GPU and %d%% of the memory; now %s",

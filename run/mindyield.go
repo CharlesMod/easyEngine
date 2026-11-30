@@ -276,6 +276,7 @@ func (s *Supervisor) mindYieldLoop() {
 				base = map[int]int{darwinRow: base[darwinRow] - oursMiB}
 			}
 			held, away, since, waitMove, said = after.others, running, time.Time{}, false, ""
+			s.setMindsAway(true)
 			s.logf("yield (minds): gave way in %.1f s; now %s", time.Since(yieldedAt).Seconds(), after)
 			continue
 		}
@@ -326,7 +327,24 @@ func (s *Supervisor) mindYieldLoop() {
 		}
 		s.logf("yield (minds): %s laid again %.1f s after the way was clear", strings.Join(away, ", "), time.Since(since).Seconds()-steady.Seconds())
 		away, base, strikes = nil, nil, 0
+		s.setMindsAway(false)
 	}
+}
+
+// MindsAway says the minds gave way to another program's use of their card
+// and are not back yet: a call that would lay or wake a mind meanwhile is
+// told so (the caller tries again), and only the give-way's own coming back
+// lays them.
+func (s *Supervisor) MindsAway() bool {
+	s.minds.mu.Lock()
+	defer s.minds.mu.Unlock()
+	return s.minds.away
+}
+
+func (s *Supervisor) setMindsAway(on bool) {
+	s.minds.mu.Lock()
+	s.minds.away = on
+	s.minds.mu.Unlock()
 }
 
 // within says every program in a holds no more than tol MiB over what it held in b.

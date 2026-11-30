@@ -61,6 +61,11 @@ type MindAsk struct {
 	// Lazy, in serve --minds, names a mind without laying it: it is started later by
 	// POST /engine/v1/minds {"name"} and stopped by DELETE, its entry kept.
 	Lazy bool `json:"lazy,omitempty"`
+	// Sleep, in serve --minds, keeps the mind's server off while nobody holds it: it is named, not
+	// laid; a call at its door wakes it (the call waits while it is laid, its saved slots laid
+	// back), and it sleeps again when its last holder lets go (the last call in the air lands with
+	// no attachment open), its slots saved. No clock: the call and the letting go are the events.
+	Sleep bool `json:"sleep,omitempty"`
 	// Shape is "free" when the engine may re-form the mind by itself from the calls waiting
 	// (docs/ENGINE.md section 7o); "" or "fixed" keeps it as asked.
 	Shape string `json:"shape,omitempty"`
@@ -161,6 +166,7 @@ type mindRun struct {
 	held     string      // the rule that last held a narrowing back, said once
 	inAir    map[int]int // the guessed prompt tokens of each admitted call
 	measured bool        // a measuring is under way
+	holding  int         // attach and detach calls under way (not calls in the air): a sleeping mind stays up for them
 }
 
 type mindReg struct {
@@ -348,6 +354,9 @@ func (s *Supervisor) Minds() []Mind {
 	for n, a := range s.minds.asks {
 		if _, ok := s.minds.m[n]; !ok {
 			phase := "stopped"
+			if a.Sleep {
+				phase = "asleep"
+			}
 			if s.minds.shaping[n] != nil {
 				phase = "laying"
 			}

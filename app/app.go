@@ -481,7 +481,7 @@ func Serve(ctx context.Context, o Options) (Result, error) {
 	if len(o.Minds) > 0 {
 		go func() {
 			for _, m := range o.Minds {
-				if m.Lazy {
+				if m.Lazy || m.Sleep { // a sleeping mind is laid by its first call
 					sup.Register(m)
 					continue
 				}

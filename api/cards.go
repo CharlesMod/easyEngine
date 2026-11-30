@@ -179,7 +179,9 @@ func (a *API) mindOnce(w http.ResponseWriter, r *http.Request, name, path string
 		return
 	}
 	if strings.HasPrefix(path, "engine/v1/attach") { // a held attachment is not a call in the air
+		done := a.S.MindHold(name) // but a sleeping mind stays up until the attachment stands (or has gone)
 		leave()
+		defer done()
 	}
 	if a.mindAttachRoute(w, r, name, path) {
 		return

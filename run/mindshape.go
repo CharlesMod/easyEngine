@@ -60,26 +60,56 @@ func (s *Supervisor) SetMindsFile(path string) {
 // leave. ok is false when no mind of that name is ready.
 func (s *Supervisor) MindEnter(ctx context.Context, name string) (url string, leave func(), ok bool) {
 	s.minds.mu.Lock()
+	woke := false
 	for {
-		ch := s.minds.shaping[name]
-		if ch == nil {
+		for {
+			ch := s.minds.shaping[name]
+			if ch == nil {
+				break
+			}
+			if s.minds.held == nil {
+				s.minds.held = map[string]int{}
+			}
+			s.minds.held[name]++
+			s.minds.mu.Unlock()
+			select {
+			case <-ch:
+			case <-ctx.Done():
+			}
+			s.minds.mu.Lock()
+			s.minds.held[name]--
+			if ctx.Err() != nil {
+				s.minds.mu.Unlock()
+				return "", nil, false
+			}
+		}
+		if m, found := s.minds.m[name]; (found && m.Phase != "ended") || woke || !s.minds.asks[name].Sleep {
 			break
 		}
-		if s.minds.held == nil {
-			s.minds.held = map[string]int{}
+		// a sleeping mind: this call is the event that wakes it. Its door is set here, under the
+		// lock, so every call that comes while it is laid waits there; a waking that fails is
+		// tried once per call, never again in a loop.
+		woke = true
+		door := make(chan struct{})
+		if s.minds.shaping == nil {
+			s.minds.shaping = map[string]chan struct{}{}
 		}
-		s.minds.held[name]++
-		s.minds.mu.Unlock()
-		select {
-		case <-ch:
-		case <-ctx.Done():
-		}
-		s.minds.mu.Lock()
-		s.minds.held[name]--
-		if ctx.Err() != nil {
+		s.minds.shaping[name] = door
+		go func() {
+			t0 := time.Now()
+			m, err := s.StartMind(context.Background(), MindAsk{Name: name})
+			if err != nil {
+				s.logf("mind %s: not woken: %v", name, err)
+			} else {
+				s.logf("mind %s: woken by a call (%s in %.1f s)", name, m.Phase, time.Since(t0).Seconds())
+			}
+			s.minds.mu.Lock()
+			if s.minds.shaping[name] == door {
+				delete(s.minds.shaping, name)
+			}
 			s.minds.mu.Unlock()
-			return "", nil, false
-		}
+			close(door)
+		}()
 	}
 	m, found := s.minds.m[name]
 	if found && m.Phase == "starting" { // laid but loading (its caller left): its load ending is the event
@@ -100,8 +130,8 @@ func (s *Supervisor) MindEnter(ctx context.Context, name string) (url string, le
 	var once bool
 	return fmt.Sprintf("http://127.0.0.1:%d", m.Port), func() {
 		s.minds.mu.Lock()
-		defer s.minds.mu.Unlock()
 		if once {
+			s.minds.mu.Unlock()
 			return
 		}
 		once = true
@@ -110,7 +140,66 @@ func (s *Supervisor) MindEnter(ctx context.Context, name string) (url string, le
 			close(m.drained)
 			m.drained = nil
 		}
+		rest := m.InFlight == 0 && m.ask.Sleep
+		s.minds.mu.Unlock()
+		if rest {
+			go s.mindRest(name)
+		}
 	}, true
+}
+
+// MindHold keeps a sleeping mind up while an attach or a detach is answered (it is not a call in
+// the air, so a re-forming does not wait on it); done lets go, and the mind may sleep.
+func (s *Supervisor) MindHold(name string) (done func()) {
+	s.minds.mu.Lock()
+	m := s.minds.m[name]
+	if m != nil {
+		m.holding++
+	}
+	s.minds.mu.Unlock()
+	return func() {
+		if m == nil {
+			return
+		}
+		s.minds.mu.Lock()
+		m.holding--
+		s.minds.mu.Unlock()
+		s.mindRest(name)
+	}
+}
+
+// mindRest puts a sleeping mind to sleep once its last holder has let go: no call in the air, no
+// attach under way, no attachment open, no re-forming. Calls that come while it stops wait at its
+// door and wake it again.
+func (s *Supervisor) mindRest(name string) {
+	s.seats.mu.Lock()
+	seats := 0
+	if ms := s.seats.minds[name]; ms != nil {
+		seats = len(ms.seats)
+	}
+	s.seats.mu.Unlock()
+	s.minds.mu.Lock()
+	m := s.minds.m[name]
+	if seats > 0 || m == nil || !m.ask.Sleep || m.Phase != "ready" || m.InFlight > 0 || m.holding > 0 ||
+		len(m.queue) > 0 || s.minds.shaping[name] != nil {
+		s.minds.mu.Unlock()
+		return
+	}
+	door := make(chan struct{})
+	if s.minds.shaping == nil {
+		s.minds.shaping = map[string]chan struct{}{}
+	}
+	s.minds.shaping[name] = door
+	s.minds.mu.Unlock()
+	t0 := time.Now()
+	s.StopMind(name)
+	s.logf("mind %s: asleep, its last holder let go (stopped in %.1f s)", name, time.Since(t0).Seconds())
+	s.minds.mu.Lock()
+	if s.minds.shaping[name] == door {
+		delete(s.minds.shaping, name)
+	}
+	s.minds.mu.Unlock()
+	close(door)
 }
 
 // slotsNow asks a ready mind's server what each slot is doing (llama-server GET /slots).

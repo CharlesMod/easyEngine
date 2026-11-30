@@ -199,6 +199,7 @@ func (s *Supervisor) mindYieldLoop() {
 		away      []string
 		since     time.Time // the readings have said "gone" or "steady" since
 		waitMove  bool      // a mind did not fit beside it: try again once the readings move
+		said      string    // the last "gone" or "steady" said, so a flicker is not said again
 		strikes   int
 		reason    string
 		yieldedAt time.Time
@@ -247,7 +248,7 @@ func (s *Supervisor) mindYieldLoop() {
 			default:
 				for _, pid := range sortedPids(r.others) {
 					if g := r.others[pid] - base[pid]; g > floor {
-						why = fmt.Sprintf("%s, which took %d MiB on the card", r.name(pid), g)
+						why = fmt.Sprintf("%s, which took %d MiB on %s", r.name(pid), g, map[bool]string{true: "the GPU", false: "the card"}[darwin])
 						break
 					}
 				}
@@ -274,7 +275,7 @@ func (s *Supervisor) mindYieldLoop() {
 				}
 				base = map[int]int{darwinRow: base[darwinRow] - oursMiB}
 			}
-			held, away, since, waitMove = after.others, running, time.Time{}, false
+			held, away, since, waitMove, said = after.others, running, time.Time{}, false, ""
 			s.logf("yield (minds): gave way in %.1f s; now %s", time.Since(yieldedAt).Seconds(), after)
 			continue
 		}
@@ -294,10 +295,12 @@ func (s *Supervisor) mindYieldLoop() {
 		}
 		if since.IsZero() {
 			since = time.Now()
-			if gone {
+			if gone && said != "gone" {
 				s.logf("yield (minds): %s is over (%s); coming back after %s steady", reason, r, steady)
-			} else {
-				s.logf("yield (minds): %s holds steady (%s); laying the minds beside it after %s", reason, r, steady)
+				said = "gone"
+			} else if !gone && said != "steady" {
+				s.logf("yield (minds): %s holds steady (%s); laying the minds beside it after %s steady", reason, r, steady)
+				said = "steady"
 			}
 			continue
 		}

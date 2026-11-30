@@ -479,8 +479,13 @@ func (s *Supervisor) StartMind(ctx context.Context, a MindAsk) (Mind, error) {
 		s.minds.mu.Unlock()
 	}
 	var uuids []string
+	metal := false // the mind is laid on Apple silicon's one GPU: no CUDA device list
 	for _, c := range a.Cards {
 		ad, ok := adapterOf(pic.Adapters, c)
+		if ok && ad.Unified && ad.UUID == "" {
+			metal = true // Apple silicon: one GPU, and Metal takes it without being told
+			continue
+		}
 		if !ok || ad.UUID == "" {
 			return Mind{}, &MindError{Status: 409, Code: "card_unknown", Msg: fmt.Sprintf("card %d has no id to hold a server to", c)}
 		}
@@ -584,7 +589,10 @@ func (s *Supervisor) StartMind(ctx context.Context, a MindAsk) (Mind, error) {
 	slots := s.mindSlots(a.Name)
 	os.MkdirAll(slots, 0o755)
 	args = append(args, "--slot-save-path", slots+string(os.PathSeparator))
-	env := append(append([]string{}, s.cfg.ExtraEnv...), "CUDA_DEVICE_ORDER=PCI_BUS_ID", "CUDA_VISIBLE_DEVICES="+strings.Join(uuids, ","))
+	env := append([]string{}, s.cfg.ExtraEnv...)
+	if !metal {
+		env = append(env, "CUDA_DEVICE_ORDER=PCI_BUS_ID", "CUDA_VISIBLE_DEVICES="+strings.Join(uuids, ","))
+	}
 	logPath := filepath.Join(s.dir, "logs", "mind-"+a.Name+".log")
 	os.MkdirAll(filepath.Dir(logPath), 0o755)
 	sink, err := lifecycle.OpenLog(logPath)
@@ -665,7 +673,11 @@ func (s *Supervisor) StartMind(ctx context.Context, a MindAsk) (Mind, error) {
 		default:
 		}
 	})
-	s.logf("mind %s: CUDA_VISIBLE_DEVICES=%s %s %s", a.Name, strings.Join(uuids, ","), launchBin, strings.Join(args, " "))
+	if metal {
+		s.logf("mind %s: %s %s", a.Name, launchBin, strings.Join(args, " "))
+	} else {
+		s.logf("mind %s: CUDA_VISIBLE_DEVICES=%s %s %s", a.Name, strings.Join(uuids, ","), launchBin, strings.Join(args, " "))
+	}
 	proc, err := s.cfg.Group.Launch(lifecycle.Spec{Name: "llama-server", Path: launchBin, Args: args, Dir: filepath.Dir(bin), Env: llamaEnv(bin, env), Log: sink})
 	mark("spawn")
 	if err != nil {

@@ -168,6 +168,9 @@ func (s *Supervisor) checkPin() {
 	if err != nil {
 		return
 	}
+	if imported(s.dir, id, tag) {
+		return // built on this machine (import-build): it is never traded for a download
+	}
 	pin, ok := cat.Asset(id)
 	if !ok || pin.URL == "" {
 		return // the catalog has no build of this backend any more: nothing to move to

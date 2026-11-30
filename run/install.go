@@ -437,7 +437,8 @@ func smokeTestWith(ctx context.Context, bin, accel string, started func(pid int)
 		}
 		return fmt.Errorf("--list-devices failed: %v: %s", err, lastLine(out))
 	}
-	if !strings.Contains(strings.ToLower(out), want) {
+	low := strings.ToLower(out)
+	if !strings.Contains(low, want) && !(accel == "metal" && strings.Contains(low, "mtl0")) { // b12651 names Metal's device MTL0
 		return fmt.Errorf("--list-devices shows no %s device", accel)
 	}
 	if accel == "vulkan" && !realVulkan(out) {

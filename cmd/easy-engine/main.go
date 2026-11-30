@@ -64,6 +64,7 @@ func usage() {
   easy-engine yield-look   (once, as JSON: what the yield sees on this machine)
   easy-engine install --model ID [--yes]
   easy-engine import  PATH
+  easy-engine import-build --id ID --tag TAG PATH   a llama-server built here (a file, or its folder) as build ID@TAG
   easy-engine status | stop
   easy-engine health  [--json]                  the prompt cache count of every mind: calls, reuse, misses and why
   easy-engine shape   <mind> [<slots> <ctx>]    say a mind's shape, or re-form it while the engine runs
@@ -90,7 +91,7 @@ func realMain() int {
 		cmd, args = os.Args[1], os.Args[2:]
 	}
 	switch cmd {
-	case "app", "serve", "setup", "install", "import", "token":
+	case "app", "serve", "setup", "install", "import", "import-build", "token":
 		// The engine deletes inside its data dir, so a dir it does not own is refused up front.
 		if err := dirs.Check(); err != nil {
 			fmt.Fprintln(os.Stderr, "easy-engine:", err)
@@ -117,6 +118,8 @@ func realMain() int {
 		code = cmdInstall(args)
 	case "import":
 		code = cmdImport(args)
+	case "import-build":
+		code = cmdImportBuild(args)
 	case "token":
 		code = cmdToken(args)
 	case "find":
@@ -373,6 +376,30 @@ func human(b int64) string {
 		f /= 1024
 	}
 	return fmt.Sprintf("%.1fTB", f)
+}
+
+// cmdImportBuild puts a llama-server built on this machine in place as a build (run.ImportBuild).
+func cmdImportBuild(args []string) int {
+	fs := newFlags("import-build")
+	id := fs.String("id", "", "backend id, as the catalog names it (metal-mac-arm64 on Apple silicon)")
+	tag := fs.String("tag", "", "llama.cpp release tag the source was built from (b12651)")
+	if fs.Parse(args) != nil || fs.NArg() != 1 || *id == "" || *tag == "" {
+		fmt.Fprintln(os.Stderr, "usage: easy-engine import-build --id ID --tag TAG PATH")
+		return 2
+	}
+	s, err := supervisor("", true)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	defer s.Shutdown()
+	a, err := s.ImportBuild(context.Background(), fs.Arg(0), *id, *tag)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "import-build:", err)
+		return 1
+	}
+	fmt.Printf("Imported %s@%s (sha256 %s), selected.\n", a.ID, a.Tag, a.SHA256)
+	return 0
 }
 
 func cmdImport(args []string) int {

@@ -204,7 +204,7 @@ func MeasureReserveCard(pic gpusense.Picture, hw probe.Hardware, host HostInfo, 
 		pic = gpusense.Picture{Adapters: as, Processes: pic.Processes, Sources: pic.Sources}
 	}
 	e, has := adapterByIndex(as, card)
-	if !has || pooled(e) || e.DedicatedMiB <= 0 {
+	if !has || !cardLike(e) {
 		return gpusense.GPUSummary{}, false
 	}
 	sum = gpusense.GPUSummary{Adapters: as, EngineAdapter: -1, HostAdapter: -1, HostIntegrated: "unknown"}
@@ -213,7 +213,9 @@ func MeasureReserveCard(pic gpusense.Picture, hw probe.Hardware, host HostInfo, 
 	return sum, true
 }
 
-// Discrete is the index of every discrete card in the picture (or hw where nothing was sensed).
+// Discrete is the index of every card a mind may be laid on, in the picture (or hw where nothing
+// was sensed): each discrete card, and Apple silicon's one GPU, whose unified memory is its card
+// (its size is what Metal may wire, its free what macOS can give: capacity, reserveAt).
 func Discrete(pic gpusense.Picture, hw probe.Hardware) []int {
 	as := pic.Adapters
 	if len(as) == 0 {
@@ -221,11 +223,16 @@ func Discrete(pic gpusense.Picture, hw probe.Hardware) []int {
 	}
 	var out []int
 	for _, a := range as {
-		if !pooled(a) && a.DedicatedMiB > 0 {
+		if cardLike(a) {
 			out = append(out, a.Index)
 		}
 	}
 	return out
+}
+
+// cardLike: a discrete card, or a unified adapter (Apple silicon), with memory to plan on.
+func cardLike(a gpusense.Adapter) bool {
+	return (!pooled(a) || a.Unified) && a.DedicatedMiB > 0
 }
 
 // reserveAt measures the reserve with the engine on adapter e (MeasureReserveOn, MeasureReserveCard).

@@ -69,3 +69,21 @@ func darwinProcs(ctx context.Context, s probe.Sources, as []Adapter, src map[str
 	}
 	return out
 }
+
+// DarwinInUseMiB is the whole Apple GPU's "In use system memory" (IOAccelerator), in MiB: what
+// every program has wired for the GPU, the engine's minds included.
+func DarwinInUseMiB(ctx context.Context, s probe.Sources) (int, bool) {
+	b, err := s.Run(ctx, "ioreg", "-r", "-c", "IOAccelerator", "-w0")
+	if err != nil {
+		return 0, false
+	}
+	m := inUseRE.FindSubmatch(b)
+	if m == nil {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(string(m[1]), 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return int(n / mib), true
+}

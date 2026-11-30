@@ -83,7 +83,8 @@ func (s *Supervisor) MindEnter(ctx context.Context, name string) (url string, le
 				return "", nil, false
 			}
 		}
-		if m, found := s.minds.m[name]; (found && m.Phase != "ended") || woke || !s.minds.asks[name].Sleep {
+		if m, found := s.minds.m[name]; (found && m.Phase != "ended") || woke || !s.minds.asks[name].Sleep || s.minds.away {
+			// (while the minds have given way, a call does not wake one: only the give-way's coming back lays them)
 			break
 		}
 		// a sleeping mind: this call is the event that wakes it. Its door is set here, under the

@@ -169,6 +169,10 @@ func (a *API) mindOnce(w http.ResponseWriter, r *http.Request, name, path string
 	// the door: a call to a mind being laid or re-formed waits here, then is counted in the air
 	base, leave, ok := a.S.MindEnter(r.Context(), name)
 	if !ok {
+		if a.S.MindsAway() {
+			failCode(w, 503, "minds_away", "the minds have given way to another program on the card; try again")
+			return
+		}
 		failCode(w, 404, "mind_unknown", "no mind of that name is ready (GET /engine/v1/minds)")
 		return
 	}

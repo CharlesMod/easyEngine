@@ -872,10 +872,8 @@ func (s *Supervisor) Run() {
 	if s.cfg.Yield != nil {
 		s.wg.Add(1)
 		go func() { defer s.wg.Done(); s.yieldLoop() }()
-		if runtime.GOOS == "darwin" { // the minds give way too where the GPU's memory is the machine's (mindyield.go)
-			s.wg.Add(1)
-			go func() { defer s.wg.Done(); s.mindYieldLoop() }()
-		}
+		s.wg.Add(1) // the minds give way too, on every system (mindyield.go)
+		go func() { defer s.wg.Done(); s.mindYieldLoop() }()
 	}
 }
 

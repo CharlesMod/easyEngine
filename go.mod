@@ -11,6 +11,6 @@ require (
 
 // The sizing core is a module of its own in core/ (docs/ENGINE.md section 13). A checkout builds
 // it from that directory; another program requires it by its tag, core/vX.Y.Z.
-require github.com/CharlesMod/easyEngine/core v0.1.4
+require github.com/CharlesMod/easyEngine/core v0.1.5
 
 replace github.com/CharlesMod/easyEngine/core => ./core

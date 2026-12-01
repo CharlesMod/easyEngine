@@ -61,9 +61,13 @@ func usage() {
   easy-engine probe
   easy-engine plan    [--profile F]
   easy-engine gpu     [--profile F] [--host-pid N] [--json]
+  easy-engine yield-look   (once, as JSON: what the yield sees on this machine)
   easy-engine install --model ID [--yes]
   easy-engine import  PATH
+  easy-engine import-build --id ID --tag TAG PATH   a llama-server built here (a file, or its folder) as build ID@TAG
   easy-engine status | stop
+  easy-engine health  [--json]                  the prompt cache count of every mind: calls, reuse, misses and why
+  easy-engine shape   <mind> [<slots> <ctx>]    say a mind's shape, or re-form it while the engine runs
   easy-engine version
 `)
 }
@@ -87,7 +91,7 @@ func realMain() int {
 		cmd, args = os.Args[1], os.Args[2:]
 	}
 	switch cmd {
-	case "app", "serve", "setup", "install", "import", "token":
+	case "app", "serve", "setup", "install", "import", "import-build", "token":
 		// The engine deletes inside its data dir, so a dir it does not own is refused up front.
 		if err := dirs.Check(); err != nil {
 			fmt.Fprintln(os.Stderr, "easy-engine:", err)
@@ -108,10 +112,14 @@ func realMain() int {
 		code = cmdPlan(args)
 	case "gpu":
 		code = cmdGPU(args)
+	case "yield-look":
+		code = cmdYieldLook()
 	case "install":
 		code = cmdInstall(args)
 	case "import":
 		code = cmdImport(args)
+	case "import-build":
+		code = cmdImportBuild(args)
 	case "token":
 		code = cmdToken(args)
 	case "find":
@@ -120,6 +128,10 @@ func realMain() int {
 		code = cmdPair(args)
 	case "status":
 		code = cmdStatus()
+	case "health":
+		code = cmdHealth(args)
+	case "shape":
+		code = cmdShape(args)
 	case "stop":
 		code = cmdStop()
 	case "version", "--version", "-v":
@@ -366,6 +378,30 @@ func human(b int64) string {
 	return fmt.Sprintf("%.1fTB", f)
 }
 
+// cmdImportBuild puts a llama-server built on this machine in place as a build (run.ImportBuild).
+func cmdImportBuild(args []string) int {
+	fs := newFlags("import-build")
+	id := fs.String("id", "", "backend id, as the catalog names it (metal-mac-arm64 on Apple silicon)")
+	tag := fs.String("tag", "", "llama.cpp release tag the source was built from (b12651)")
+	if fs.Parse(args) != nil || fs.NArg() != 1 || *id == "" || *tag == "" {
+		fmt.Fprintln(os.Stderr, "usage: easy-engine import-build --id ID --tag TAG PATH")
+		return 2
+	}
+	s, err := supervisor("", true)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	defer s.Shutdown()
+	a, err := s.ImportBuild(context.Background(), fs.Arg(0), *id, *tag)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "import-build:", err)
+		return 1
+	}
+	fmt.Printf("Imported %s@%s (sha256 %s), selected.\n", a.ID, a.Tag, a.SHA256)
+	return 0
+}
+
 func cmdImport(args []string) int {
 	if len(args) != 1 {
 		fmt.Fprintln(os.Stderr, "usage: easy-engine import PATH")
@@ -419,6 +455,130 @@ func cmdToken(args []string) int {
 		return 1
 	}
 	fmt.Println(tok)
+	return 0
+}
+
+// cmdHealth prints GET /engine/v1/health short (--json: as it is).
+func cmdHealth(args []string) int {
+	fs := flag.NewFlagSet("health", flag.ContinueOnError)
+	asJSON := fs.Bool("json", false, "print the whole answer as JSON")
+	if fs.Parse(args) != nil {
+		return 2
+	}
+	tg, ok := engineTarget()
+	if !ok {
+		fmt.Fprintln(os.Stderr, "easy-engine: no engine is running")
+		return 1
+	}
+	req, _ := tg.NewRequest("GET", "/engine/v1/health", nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	defer resp.Body.Close()
+	if *asJSON || resp.StatusCode != 200 {
+		io.Copy(os.Stdout, resp.Body)
+		return 0
+	}
+	var h run.Health
+	if err := json.NewDecoder(resp.Body).Decode(&h); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	fmt.Printf("miss: reuse under %.2f with more than %d fresh tokens\n", h.Floor, h.Fresh)
+	for _, l := range h.Lines() {
+		fmt.Println(l)
+	}
+	return 0
+}
+
+// cmdShape says a mind's shape (easy-engine shape <mind>), or re-forms it
+// (easy-engine shape <mind> <slots> <ctx per slot> [drain seconds]) and says how long it took.
+func cmdShape(args []string) int {
+	if len(args) != 1 && len(args) != 3 && len(args) != 4 {
+		fmt.Fprintln(os.Stderr, "usage: easy-engine shape <mind> [<slots> <tokens per slot> [<seconds to let calls land>]]")
+		return 2
+	}
+	tg, ok := engineTarget()
+	if !ok {
+		fmt.Fprintln(os.Stderr, "easy-engine: no engine is running")
+		return 1
+	}
+	if len(args) == 1 {
+		req, _ := tg.NewRequest("GET", "/engine/v1/minds", nil)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		defer resp.Body.Close()
+		var l struct{ Minds []run.Mind }
+		if err := json.NewDecoder(resp.Body).Decode(&l); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		for _, m := range l.Minds {
+			if m.Name != args[0] {
+				continue
+			}
+			busy := 0
+			for _, sl := range m.SlotsNow {
+				if sl.Busy {
+					busy++
+				}
+			}
+			fmt.Printf("%s: %s, %d slots of %d tokens, %d busy, %d in the air, %d held\n", m.Name, m.Phase, m.Shape.Slots, m.Shape.CtxPerSlot, busy, m.InFlight, m.Held)
+			if n := m.LastShape; n != nil {
+				by := "asked"
+				if n.Auto {
+					by = "by itself"
+				}
+				back := ""
+				if n.PutBack {
+					back = ", put back"
+				}
+				fmt.Printf("last re-formed %s: %d x %d -> %d x %d %s%s, in %.1fs: %s\n", n.At.Format("15:04:05"), n.From[0], n.From[1], n.To[0], n.To[1], by, back, n.TookS, n.Why)
+			}
+			return 0
+		}
+		fmt.Fprintln(os.Stderr, "easy-engine: no mind of that name")
+		return 1
+	}
+	var in run.ShapeAsk
+	if _, err := fmt.Sscan(args[1]+" "+args[2], &in.Slots, &in.CtxPerSlot); err != nil {
+		fmt.Fprintln(os.Stderr, "shape: <slots> <tokens per slot> are numbers")
+		return 2
+	}
+	if len(args) == 4 {
+		fmt.Sscan(args[3], &in.DrainS)
+	}
+	b, _ := json.Marshal(in)
+	req, _ := tg.NewRequest("POST", "/engine/v1/minds/"+args[0]+"/shape", bytes.NewReader(b))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	defer resp.Body.Close()
+	var r run.Reshaped
+	raw, _ := io.ReadAll(resp.Body)
+	if json.Unmarshal(raw, &r) != nil || r.Mind.Name == "" {
+		fmt.Fprintf(os.Stderr, "shape: %s %s\n", resp.Status, raw)
+		return 1
+	}
+	fmt.Printf("%s: %d x %d -> %d x %d, %s, in %.2fs (held %d, cut off %d, bound %.0fs)\n", r.Mind.Name, r.From[0], r.From[1], r.Mind.Shape.Slots, r.Mind.Shape.CtxPerSlot, r.Mind.Phase, r.TookS, r.Held, r.CutOff, r.DrainMax)
+	for _, t := range r.Steps {
+		fmt.Printf("  %-10s %6.2fs\n", t.Step, t.S)
+	}
+	if r.Why != "" {
+		fmt.Println("  why:", r.Why)
+	}
+	fmt.Println("  kept:", r.Kept)
+	if r.PutBack {
+		return 1
+	}
 	return 0
 }
 

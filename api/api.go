@@ -106,6 +106,8 @@ func (a *API) Handler() http.Handler {
 		switch {
 		case strings.HasPrefix(r.URL.Path, "/engine/"):
 			a.engine(w, r)
+		case strings.HasPrefix(r.URL.Path, "/minds/"):
+			a.mindProxy(w, r)
 		case r.URL.Path == "/chat" || strings.HasPrefix(r.URL.Path, "/chat/"):
 			a.chat(w, r)
 		case r.URL.Path == "/" || r.URL.Path == "/index.html":
@@ -173,6 +175,9 @@ func (a *API) engine(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if a.pairRoute(w, r, name, need) {
+		return
+	}
+	if a.cardsRoute(w, r, ctx, name, need) {
 		return
 	}
 	switch name {
@@ -366,6 +371,10 @@ func (a *API) engine(w http.ResponseWriter, r *http.Request) {
 	case "look":
 		if need("POST") {
 			a.look(w, r)
+		}
+	case "health":
+		if need("GET") {
+			a.health(w, r)
 		}
 	case "facts":
 		if need("GET") {

@@ -1465,13 +1465,17 @@ func (r *clientReg) serveFromVacantLocked(a *attachment, h *Help) (resumed bool)
 		a.slots, resumed = own, true
 		r.unplanLocked(a.key) // a reshape its leave asked for is not needed: it is back
 	case optsOK && ctxOK && len(free) >= a.prof.Slots:
+		// its own kept slots first, then slots no other client keeps, and another client's kept
+		// slot (its context lost to this one) only when none is left
 		pick := append([]int{}, own...)
-		for _, e := range free {
-			if len(pick) == a.prof.Slots {
-				break
-			}
-			if !slices.Contains(pick, e) {
-				pick = append(pick, e)
+		for _, unkeyed := range []bool{true, false} {
+			for _, e := range free {
+				if len(pick) == a.prof.Slots {
+					break
+				}
+				if (m.keys[e] == "") == unkeyed && !slices.Contains(pick, e) {
+					pick = append(pick, e)
+				}
 			}
 		}
 		pick = pick[:a.prof.Slots]

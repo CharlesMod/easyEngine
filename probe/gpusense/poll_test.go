@@ -94,8 +94,34 @@ func TestProcsWindows(t *testing.T) {
 }
 
 func TestProcsOtherOS(t *testing.T) {
-	ps, src := Procs(context.Background(), &fake{goos: "darwin"}, nil)
-	if ps != nil || src["procs"] != "not available on darwin" {
+	ps, src := Procs(context.Background(), &fake{goos: "freebsd"}, nil)
+	if ps != nil || src["procs"] != "not available on freebsd" {
 		t.Errorf("%v %v", ps, src)
+	}
+}
+
+func TestProcsDarwin(t *testing.T) {
+	f := &fake{goos: "darwin", cmds: map[string]string{
+		"ioreg -r -c AGXDeviceUserClient -w0": `+-o AGXDeviceUserClient  <class AGXDeviceUserClient, id 0x1>
+    {
+      "IOUserClientCreator" = "pid 412, WindowServer"
+    }
++-o AGXDeviceUserClient  <class AGXDeviceUserClient, id 0x2>
+    {
+      "IOUserClientCreator" = "pid 9001, Game"
+    }`,
+		"ioreg -r -c IOAccelerator -w0": `+-o AGXAcceleratorG14X  <class AGXAcceleratorG14X>
+    {
+      "PerformanceStatistics" = {"In use system memory"=2147483648,"Alloc system memory"=4294967296}
+    }`,
+	}}
+	ps, src := Procs(context.Background(), f, []Adapter{{Index: 0}})
+	byPID := map[int]Process{}
+	for _, p := range ps {
+		byPID[p.PID] = p
+	}
+	if len(ps) != 3 || byPID[412].Name != "WindowServer" || byPID[9001].Name != "Game" || byPID[9001].DedicatedMiB != 0 ||
+		byPID[-1].DedicatedMiB != 2048 || src["ioreg-clients"] != "ok" || src["ioreg-memory"] != "ok" {
+		t.Errorf("%+v %v", ps, src)
 	}
 }

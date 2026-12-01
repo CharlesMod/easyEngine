@@ -53,6 +53,14 @@ type Options struct {
 	Yield *run.YieldConfig
 	// Started is called once the engine listens (not when it attached to another).
 	Started func(port int)
+	// Minds are laid once the engine listens (serve --minds FILE; docs/ENGINE.md section 7m), each
+	// on its own cards, one after another; a mind that cannot be laid is logged and the rest go on.
+	Minds []run.MindAsk
+	// MindsFile is the file Minds were read from: a re-formed mind's shape is kept there.
+	MindsFile string
+	// MissFloor and MissFresh judge a prompt cache miss (run.Config; zero: the defaults).
+	MissFloor float64
+	MissFresh int
 
 	// Resident is the app (easy-engine app): the engine never ends with its clients. The model
 	// waits unloaded for a connection (an attach or a request), and when the last attached
@@ -343,6 +351,7 @@ func Serve(ctx context.Context, o Options) (Result, error) {
 	cfg := run.Config{DataDir: dir, Profile: prof, Version: o.Version, Parents: w.PIDs, StartSleeping: o.Resident, Vision: o.Vision, // the app waits for a connection
 		ProfileGiven:   o.Profile != nil || o.ProfilePath != "", // a profile given is the base client
 		RemoteListener: !loopback}                               // another machine may call: never the RAM prompt cache
+	cfg.MissFloor, cfg.MissFresh = o.MissFloor, o.MissFresh
 	if o.Yield != nil {
 		y := *o.Yield
 		y.Except = append(append([]string{}, y.Except...), prof.YieldExcept...)
@@ -468,6 +477,22 @@ func Serve(ctx context.Context, o Options) (Result, error) {
 	an.apply(sup.Discovery(), info())
 	defer an.close()
 	sup.Run()
+	sup.SetMindsFile(o.MindsFile)
+	if len(o.Minds) > 0 {
+		go func() {
+			for _, m := range o.Minds {
+				if m.Lazy || m.Sleep { // a sleeping mind is laid by its first call
+					sup.Register(m)
+					continue
+				}
+				if got, err := sup.StartMind(ctx, m); err != nil {
+					sup.Note(fmt.Sprintf("mind %s not laid: %v", m.Name, err))
+				} else if got.Phase != "ready" {
+					sup.Note(fmt.Sprintf("mind %s did not come up: %s", got.Name, got.Why))
+				}
+			}
+		}()
+	}
 	if o.Started != nil {
 		o.Started(port)
 	}

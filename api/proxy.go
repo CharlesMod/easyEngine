@@ -307,6 +307,13 @@ func (a *API) proxy(w http.ResponseWriter, r *http.Request) {
 			ModifyResponse: modify,
 			ErrorHandler:   badGateway,
 		}
+		if r.Method == http.MethodPost && completionPath(r.URL.Path) {
+			slot := askedSlot(r)
+			if engineSlot != nil {
+				slot = *engineSlot
+			}
+			rp.ModifyResponse = a.tapHealth(modify, "main", healthClient(r, att), slot)
+		}
 		forward(w, r, rp, a.fwd(false, id).with(sw).slots(engineSlots).ending(&sum))
 	}
 }

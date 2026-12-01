@@ -1,0 +1,896 @@
+package run
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/CharlesMod/easyEngine/catalog"
+	"github.com/CharlesMod/easyEngine/core/fit"
+	"github.com/CharlesMod/easyEngine/core/gguf"
+	"github.com/CharlesMod/easyEngine/host"
+	"github.com/CharlesMod/easyEngine/lifecycle"
+	"github.com/CharlesMod/easyEngine/probe/gpusense"
+)
+
+// Minds are models laid on cards a caller chooses (docs/ENGINE.md section 7m), each its own
+// llama-server beside the engine's own mind: one on each card of a two-card machine, or one across
+// both. The engine's own mind is untouched by them: it keeps its card, its clients and its yield,
+// and counts what minds hold on its card as others. A mind is served at /minds/<name>/... and
+// stops when asked, or with the engine.
+
+// MindAsk is POST /engine/v1/minds: a name, and the fit ask it is laid by (its cards needed).
+type MindAsk struct {
+	Name string `json:"name"`
+	FitAsk
+	// Spec is the server's speculative decoding (--spec-type): ngram-mod, draft-mtp, ... A
+	// draft-mtp on a file with no MTP head (<arch>.nextn_predict_layers) is left out, and said.
+	Spec []string `json:"spec,omitempty"`
+	// NUMA binds the server's threads and memory to the first card's own NUMA node (numactl),
+	// where the machine has more than one node and numactl is installed.
+	NUMA bool `json:"numa,omitempty"`
+	// Threads is the server's -t; 0 leaves llama-server's own.
+	Threads int `json:"threads,omitempty"`
+	// Samplers are the mind's sampler profiles by name (official at launch; X-Easy-Sampler picks
+	// one per call), for a file no catalogue model matches, or over the catalogue's own.
+	Samplers map[string]catalog.SamplerProfile `json:"samplers,omitempty"`
+	// DefaultSampler is the profile a call that names none gets (X-Easy-Sampler absent);
+	// "" keeps the engine's default for its clients, rp.
+	DefaultSampler string `json:"default_sampler,omitempty"`
+	// Args are more llama-server flags, laid after the engine's own (such as the draft's cache
+	// type, -ctkd q4_0 -ctvd q4_0).
+	Args []string `json:"args,omitempty"`
+	// Draft is a drafter model file for draft-mtp or draft-simple (llama-server
+	// --spec-draft-model): a model whose MTP head is a file of its own (Gemma 4), or a small draft model.
+	Draft string `json:"draft,omitempty"`
+	// Projector is a vision projector file (llama-server --mmproj), so the mind reads pictures in
+	// its chat (image_url parts). Its card memory is not in the fit; the card must hold it beside.
+	Projector string `json:"projector,omitempty"`
+	// Lazy, in serve --minds, names a mind without laying it: it is started later by
+	// POST /engine/v1/minds {"name"} and stopped by DELETE, its entry kept.
+	Lazy bool `json:"lazy,omitempty"`
+	// Sleep, in serve --minds, keeps the mind's server off while nobody holds it: it is named, not
+	// laid; a call at its door wakes it (the call waits while it is laid, its saved slots laid
+	// back), and it sleeps again when its last holder lets go (the last call in the air lands with
+	// no attachment open), its slots saved. No clock: the call and the letting go are the events.
+	Sleep bool `json:"sleep,omitempty"`
+	// Shape is "free" when the engine may re-form the mind by itself from the calls waiting
+	// (docs/ENGINE.md section 7o); "" or "fixed" keeps it as asked.
+	Shape string `json:"shape,omitempty"`
+
+	pre *FitAnswer // a re-forming's fit, asked before the stop: not asked again
+}
+
+// Register names a mind without laying it (serve --minds, lazy).
+func (s *Supervisor) Register(a MindAsk) {
+	a.pre = nil
+	s.minds.mu.Lock()
+	defer s.minds.mu.Unlock()
+	if s.minds.asks == nil {
+		s.minds.asks = map[string]MindAsk{}
+	}
+	s.minds.asks[a.Name] = a
+}
+
+// Mind is one mind, as GET /engine/v1/minds says it.
+type Mind struct {
+	Name    string         `json:"name"`
+	Model   string         `json:"model,omitempty"`
+	Path    string         `json:"path"`
+	Cards   []int          `json:"cards"`
+	Shape   fit.CardsShape `json:"shape"`
+	Phase   string         `json:"phase"` // starting | ready | ended
+	Why     string         `json:"why,omitempty"`
+	Pid     int            `json:"pid,omitempty"`
+	Port    int            `json:"port,omitempty"`
+	Started time.Time      `json:"started"`
+	Log     string         `json:"log"`
+	// Sampler is the catalogue model whose sampler profiles the mind takes (its official one at
+	// launch; X-Easy-Sampler on a call picks official, rp or structured); "" when none matches.
+	Sampler string   `json:"sampler,omitempty"`
+	Spec    []string `json:"spec,omitempty"` // the --spec-type it runs with
+	Notes   []string `json:"notes,omitempty"`
+	NUMA    int      `json:"numa_node,omitempty"`
+	// DefaultSampler is the profile a call naming none gets.
+	DefaultSampler string `json:"default_sampler,omitempty"`
+	// Load is how long each step of its last laying took, in order (fit, cards, flags, spawn,
+	// listening, up, laid back, total).
+	Load []Took `json:"load,omitempty"`
+	// InFlight is the calls in the air through /minds/<name>/; Held the calls waiting at its door
+	// while it is re-formed. SlotsNow is each slot's word from its server (GET /engine/v1/minds).
+	InFlight int       `json:"in_flight"`
+	Held     int       `json:"held,omitempty"`
+	SlotsNow []SlotNow `json:"slots_now,omitempty"`
+
+	// LastShape is its last re-forming: from, to, why, and whether the engine chose it.
+	LastShape *ShapeNote `json:"last_shape,omitempty"`
+
+	profiles  map[string]catalog.SamplerProfile
+	projector bool
+}
+
+// Took is one step of a laying or a re-forming and how long it took.
+type Took struct {
+	Step string  `json:"step"`
+	S    float64 `json:"s"`
+}
+
+// SlotNow is one slot of a ready mind as its server says it: busy while it answers a call.
+type SlotNow struct {
+	ID   int  `json:"id"`
+	Busy bool `json:"busy"`
+}
+
+// MindError is a refusal of a mind, with the fit that refused it where there is one.
+type MindError struct {
+	Status int
+	Code   string
+	Msg    string
+	Fit    *CardFit
+}
+
+func (e *MindError) Error() string { return e.Msg }
+
+type mindRun struct {
+	Mind
+	proc  *lifecycle.Proc
+	ready chan struct{} // closed once the phase leaves "starting"
+	// drained is closed when the last call in the air leaves, while a re-forming waits on it
+	drained chan struct{}
+	ask     MindAsk // what it was laid by (its shape: fixed or free)
+	// the door's order: calls admitted to the server (at most one a slot), calls waiting their
+	// turn, saved slots being read again (each gives way to a call), calls landed since laid
+	running int
+	queue   []*doorWaiter
+	rereads map[int]context.CancelFunc
+	landed  int
+	// for measuring it again after calls (its card memory grows at call time: pictures, batches)
+	seed     fit.Footprint
+	gpu      string
+	peakMiB  int
+	readyMiB int
+	recorded int         // the reading last kept in the book
+	autoing  bool        // a re-forming the engine chose is under way
+	held     string      // the rule that last held a narrowing back, said once
+	inAir    map[int]int // the guessed prompt tokens of each admitted call
+	measured bool        // a measuring is under way
+	holding  int         // attach and detach calls under way (not calls in the air): a sleeping mind stays up for them
+}
+
+type mindReg struct {
+	mu   sync.Mutex
+	m    map[string]*mindRun
+	asks map[string]MindAsk // every mind named, laid or not: POST {"name"} lays one again
+	// shaping holds the door of a mind being re-formed: closed when it is through
+	shaping map[string]chan struct{}
+	held    map[string]int // calls waiting at a held door
+	file    string         // serve --minds FILE, where a re-formed shape is kept for the next start
+	growth  map[string]int // card memory a mind's calls were seen to add over its reading at ready, by book key
+	notes   map[string]*ShapeNote
+	seq     int
+	pic     gpusense.Picture // the cards' ids and buses, read once
+	havePic bool
+	given   map[string][2]int // the shape a mind was last given (laid or asked): slots, ctx; a free mind drifts back to it
+
+	// away: the minds gave way to another program (mindyield.go); nothing
+	// but their coming back lays them until it is false again
+	away bool
+}
+
+func (r *mindReg) byCard() map[int][]string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	on := map[int][]string{}
+	for _, m := range r.m {
+		if m.Phase == "ended" {
+			continue
+		}
+		for _, c := range m.Cards {
+			on[c] = append(on[c], m.Name)
+		}
+	}
+	for _, v := range on {
+		sort.Strings(v)
+	}
+	return on
+}
+
+var mindName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
+
+// mindKey is the calibration book's key for a model file on a card of one name: the file by its
+// path and size (a mind's file is not hashed), the card's name, and the build that runs minds.
+func (s *Supervisor) mindKey(path, gpu string) string {
+	size := int64(0)
+	if st, err := os.Stat(path); err == nil {
+		size = st.Size()
+	}
+	return fit.BookKey(fmt.Sprintf("file:%s:%d", path, size), gpu, "mind:"+filepath.Base(filepath.Dir(s.anyServer())))
+}
+
+// calibrateMind reads what a ready mind on one card holds there and keeps it in the book, so a
+// later fit of the same file on a card of that name is measured, not predicted.
+func (s *Supervisor) calibrateMind(ctx context.Context, m Mind, seed fit.Footprint, gpu string) {
+	if len(m.Cards) != 1 {
+		return // a split across cards is not calibrated: the book holds one card's reading
+	}
+	mib, err := s.cfg.Measure(ctx, m.Pid)
+	if err != nil || mib <= 0 {
+		return
+	}
+	key := s.mindKey(m.Path, gpu)
+	// read at ready, before any call: what calls add (a picture's encoding, larger batches) is
+	// kept beside it, as learned for this file on this card, else a projector's guess
+	s.minds.mu.Lock()
+	if mr := s.minds.m[m.Name]; mr != nil && mr.Pid == m.Pid {
+		mr.peakMiB, mr.readyMiB = max(mr.peakMiB, mib), mib
+	}
+	grow := s.minds.growth[key]
+	if m.projector {
+		grow = max(grow, projectorCallMiB)
+	}
+	if mr := s.minds.m[m.Name]; mr != nil && mr.Pid == m.Pid {
+		mr.recorded = mib + grow
+	}
+	s.minds.mu.Unlock()
+	s.calibrateAt(m, seed, key, gpu, mib+grow, fmt.Sprintf("%d at ready + %d at call time", mib, grow))
+}
+
+// projectorCallMiB is what a mind with a projector was seen to add at call time on a P40 (a
+// 26B with its F16 projector: 24026 MiB at ready, 24239 after a picture), until it is measured.
+const projectorCallMiB = 256
+
+// calibrateAt keeps a reading of a mind's card memory in the book.
+func (s *Supervisor) calibrateAt(m Mind, seed fit.Footprint, key, gpu string, mib int, what string) {
+	s.mu.Lock()
+	c, err := s.st.Book.Calibrate(key, seed, m.Shape.Shape, mib, time.Now())
+	s.mu.Unlock()
+	if err != nil {
+		s.logf("mind %s: measured %d MiB, not recorded: %v", m.Name, mib, err)
+		return
+	}
+	s.logf("mind %s: measured %d MiB on %s (%s), %s", m.Name, mib, gpu, what, c)
+	s.save()
+}
+
+// mindSlots is where a mind's prompt cache is kept across a stop: one file a slot, named by the
+// model's file and the slot, so a mind laid again with the same file lays it back into any shape
+// whose slot holds its tokens (slots.json says how many each file has).
+func (s *Supervisor) mindSlots(name string) string {
+	return filepath.Join(s.dir, "contexts", "minds", name)
+}
+
+func slotFile(m Mind, slot int) string {
+	return fmt.Sprintf("%s-slot%d.bin", strings.TrimSuffix(filepath.Base(m.Path), ".gguf"), slot)
+}
+
+// legacySlotFile is a slot's file as engines up to f890fbd named it (<model>-<ctx>-<slot>.bin):
+// the newest of any context, laid back once; its next save is under the new name.
+func legacySlotFile(m Mind, slots string, slot int) string {
+	got, _ := filepath.Glob(filepath.Join(slots, fmt.Sprintf("%s-*-%d.bin", strings.TrimSuffix(filepath.Base(m.Path), ".gguf"), slot)))
+	best, bt := "", time.Time{}
+	for _, g := range got {
+		if st, err := os.Stat(g); err == nil && st.ModTime().After(bt) {
+			best, bt = filepath.Base(g), st.ModTime()
+		}
+	}
+	return best
+}
+
+const slotTokensFile = "slots.json"
+
+// slotTokens is how many tokens each saved slot file holds, by file name.
+func slotTokens(slots string) map[string]int {
+	n := map[string]int{}
+	if b, err := os.ReadFile(filepath.Join(slots, slotTokensFile)); err == nil {
+		json.Unmarshal(b, &n)
+	}
+	return n
+}
+
+// saveMindSlots saves each slot of a ready mind under its file and notes its tokens; it answers
+// the tokens saved, by slot.
+func (s *Supervisor) saveMindSlots(m Mind) map[int]int {
+	url := fmt.Sprintf("http://127.0.0.1:%d", m.Port)
+	dir := s.mindSlots(m.Name)
+	toks := slotTokens(dir)
+	out := map[int]int{}
+	for i := 0; i < m.Shape.Slots; i++ {
+		n, err := slotCallMind(url, "save", slotFile(m, i), i)
+		if err != nil {
+			s.logf("mind %s: %v", m.Name, err)
+			continue
+		}
+		toks[slotFile(m, i)], out[i] = n, n
+	}
+	if b, err := json.Marshal(toks); err == nil {
+		os.WriteFile(filepath.Join(dir, slotTokensFile), b, 0o644)
+	}
+	return out
+}
+
+// slotCallMind asks a mind's server to save or restore one slot (llama-server's own
+// /slots/<id>?action=); it answers once the server has done it.
+func slotCallMind(url, action, file string, slot int) (int, error) {
+	body := strings.NewReader(fmt.Sprintf(`{"filename": %q}`, file))
+	// Clock: a timeout on one call (the server's own, on this machine); a large cache takes a while.
+	c := &http.Client{Timeout: 120 * time.Second}
+	r, err := c.Post(fmt.Sprintf("%s/slots/%d?action=%s", url, slot, action), "application/json", body)
+	if err != nil {
+		return 0, err
+	}
+	defer r.Body.Close()
+	if r.StatusCode != 200 {
+		return 0, fmt.Errorf("%s slot %d: %s", action, slot, r.Status)
+	}
+	var rep struct {
+		Restored int `json:"n_restored"`
+		Saved    int `json:"n_saved"`
+	}
+	json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&rep)
+	return rep.Restored + rep.Saved, nil
+}
+
+// Minds is GET /engine/v1/minds.
+func (s *Supervisor) Minds() []Mind {
+	s.minds.mu.Lock()
+	out := []Mind{}
+	for _, m := range s.minds.m {
+		mm := m.Mind
+		mm.Held = s.minds.held[mm.Name]
+		out = append(out, mm)
+	}
+	for n, a := range s.minds.asks {
+		if _, ok := s.minds.m[n]; !ok {
+			phase := "stopped"
+			if a.Sleep {
+				phase = "asleep"
+			}
+			if s.minds.shaping[n] != nil {
+				phase = "laying"
+			}
+			out = append(out, Mind{Name: n, Model: a.Model, Path: a.Path, Cards: a.Cards, Phase: phase, Held: s.minds.held[n]})
+		}
+	}
+	s.minds.mu.Unlock()
+	for i := range out { // each slot busy or not, from the server, outside the lock
+		if out[i].Phase == "ready" {
+			out[i].SlotsNow = slotsNow(fmt.Sprintf("http://127.0.0.1:%d", out[i].Port))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+// MindURL is where the proxy sends /minds/<name>/...; ok is false unless the mind is ready.
+func (s *Supervisor) MindURL(name string) (string, bool) {
+	s.minds.mu.Lock()
+	defer s.minds.mu.Unlock()
+	m, ok := s.minds.m[name]
+	if !ok || m.Phase != "ready" {
+		return "", false
+	}
+	return fmt.Sprintf("http://127.0.0.1:%d", m.Port), true
+}
+
+// anyServer is the llama-server of the installed build, else of any build unpacked under backends/.
+func (s *Supervisor) anyServer() string {
+	s.mu.Lock()
+	be, tag := s.st.Backend, s.st.Build
+	s.mu.Unlock()
+	if be != "" {
+		if bin := findServer(backendDir(s.dir, be, tag)); bin != "" {
+			return bin
+		}
+	}
+	return findServer(filepath.Join(s.dir, "backends"))
+}
+
+// StartMind is POST /engine/v1/minds. It answers once the mind is ready or has ended: the load
+// finishing is the event it waits on, never a clock.
+func (s *Supervisor) StartMind(ctx context.Context, a MindAsk) (Mind, error) {
+	if !mindName.MatchString(a.Name) {
+		return Mind{}, &MindError{Status: 400, Code: "bad_request", Msg: "a mind's name is 1 to 32 of a-z, 0-9 and -"}
+	}
+	if a.Model == "" && a.Path == "" { // a mind named before: laid as it was named
+		s.minds.mu.Lock()
+		known, ok := s.minds.asks[a.Name]
+		s.minds.mu.Unlock()
+		if !ok {
+			return Mind{}, &MindError{Status: 404, Code: "mind_unknown", Msg: "no mind of that name was named: give its model or path"}
+		}
+		a = known
+	}
+	if len(a.Cards) == 0 {
+		return Mind{}, &MindError{Status: 400, Code: "bad_request", Msg: "name the cards to lay the mind on (cards)"}
+	}
+	t0, last := time.Now(), time.Now()
+	var load []Took
+	var loadMu sync.Mutex
+	mark := func(step string) { // how long each step of the laying took
+		loadMu.Lock()
+		now := time.Now()
+		load = append(load, Took{step, now.Sub(last).Seconds()})
+		last = now
+		loadMu.Unlock()
+	}
+	s.Register(a)
+	s.minds.mu.Lock()
+	if s.minds.shaping == nil {
+		s.minds.shaping = map[string]chan struct{}{}
+	}
+	if s.minds.shaping[a.Name] == nil { // a call to the mind waits at its door while it is laid (a re-forming holds it already)
+		door := make(chan struct{})
+		s.minds.shaping[a.Name] = door
+		defer func() {
+			s.minds.mu.Lock()
+			if s.minds.shaping[a.Name] == door {
+				delete(s.minds.shaping, a.Name)
+			}
+			s.minds.mu.Unlock()
+			close(door)
+		}()
+	}
+	if s.minds.m == nil {
+		s.minds.m = map[string]*mindRun{}
+	}
+	if m, ok := s.minds.m[a.Name]; ok && m.Phase != "ended" {
+		s.minds.mu.Unlock()
+		return Mind{}, &MindError{Status: 409, Code: "conflict", Msg: "a mind of that name runs: stop it first"}
+	}
+	s.minds.mu.Unlock()
+	var ans FitAnswer
+	var err error
+	if a.pre != nil {
+		ans = *a.pre
+	} else {
+		ans, err = s.Fit(ctx, a.FitAsk)
+	}
+	if err != nil {
+		if errors.Is(err, ErrNoFitModel) {
+			return Mind{}, &MindError{Status: 404, Code: "model_unknown", Msg: err.Error()}
+		}
+		return Mind{}, err
+	}
+	mark("fit")
+	cf := ans.Across
+	if len(ans.Alone) > 0 {
+		cf = &ans.Alone[0]
+	}
+	if cf == nil || cf.Fits != "yes" {
+		return Mind{}, &MindError{Status: 409, Code: "too_big", Msg: "it does not fit those cards: " + cf.Why, Fit: cf}
+	}
+	if ans.Path == "" {
+		return Mind{}, &MindError{Status: 409, Code: "not_installed", Msg: "the model is not on this machine: install it, or name its file (path)"}
+	}
+	bin := s.anyServer()
+	if bin == "" {
+		return Mind{}, &MindError{Status: 409, Code: "no_backend", Msg: "no llama.cpp build is installed"}
+	}
+	// the cards' ids and buses do not change while the engine runs: the picture of the last
+	// laying serves (a nvidia-smi and /proc reading costs seconds on a busy machine)
+	s.minds.mu.Lock()
+	pic, havePic := s.minds.pic, s.minds.havePic
+	s.minds.mu.Unlock()
+	if !havePic {
+		if pic, _, _, err = s.cardsNow(ctx); err != nil {
+			return Mind{}, err
+		}
+		s.minds.mu.Lock()
+		s.minds.pic, s.minds.havePic = pic, true
+		s.minds.mu.Unlock()
+	}
+	var uuids []string
+	metal := false // the mind is laid on Apple silicon's one GPU: no CUDA device list
+	for _, c := range a.Cards {
+		ad, ok := adapterOf(pic.Adapters, c)
+		if ok && ad.Unified && ad.UUID == "" {
+			metal = true // Apple silicon: one GPU, and Metal takes it without being told
+			continue
+		}
+		if !ok || ad.UUID == "" {
+			return Mind{}, &MindError{Status: 409, Code: "card_unknown", Msg: fmt.Sprintf("card %d has no id to hold a server to", c)}
+		}
+		uuids = append(uuids, ad.UUID)
+	}
+	mark("cards")
+	port, err := freePort()
+	if err != nil {
+		return Mind{}, err
+	}
+	shape := *cf.Shape
+	known := knownFlags(bin, s.cfg.ExtraEnv)
+	mark("flags")
+	// the catalogue model the file is, by its name: its official sampler at launch, its profiles per call
+	var notes []string
+	var samplerID string
+	var profiles map[string]catalog.SamplerProfile
+	var official *catalog.SamplerProfile
+	if cat, err := s.catalog(); err == nil {
+		if cm, ok := cat.ModelByName(filepath.Base(ans.Path)); ok && len(cm.Sampler) > 0 {
+			samplerID, profiles = cm.ID, cm.Sampler
+			if p, ok := cm.Sampler[catalog.ProfileOfficial]; ok {
+				official = &p
+			}
+		}
+	}
+	if len(a.Samplers) > 0 { // the mind's own profiles, over the catalogue's
+		merged := map[string]catalog.SamplerProfile{}
+		for k, v := range profiles {
+			merged[k] = v
+		}
+		for k, v := range a.Samplers {
+			merged[k] = v
+		}
+		profiles = merged
+		if samplerID == "" {
+			samplerID = "own"
+		}
+		if p, ok := profiles[catalog.ProfileOfficial]; ok {
+			official = &p
+		}
+	}
+	if samplerID == "" {
+		notes = append(notes, "no catalogue model matches the file's name: no sampler at launch, X-Easy-Sampler passes through")
+	}
+	args, _ := BuildArgs(ans.Path, shape.Shape, "127.0.0.1", port, a.Name, known, official)
+	args = append(args, fit.CardsArgs(shape)[len(fit.Args(shape.Shape)):]...)
+	var spec []string
+	for _, t := range a.Spec {
+		if t == "draft-mtp" && a.Draft == "" && !hasMTP(ans.Path) {
+			notes = append(notes, "draft-mtp left out: the file has no MTP head (no nextn_predict_layers) and no drafter file is named (draft)")
+			continue
+		}
+		spec = append(spec, t)
+	}
+	if len(spec) > 0 {
+		args = append(args, "--spec-type", strings.Join(spec, ","))
+	}
+	if a.Projector != "" {
+		if _, err := os.Stat(a.Projector); err != nil {
+			return Mind{}, &MindError{Status: 409, Code: "projector_unknown", Msg: "the projector file is not there: " + err.Error()}
+		}
+		args = append(args, "--mmproj", a.Projector)
+	}
+	// a drafter file is loaded only for a draft-* type: llama-server asserts on a Gemma 4
+	// drafter it was given without draft-mtp
+	drafts := false
+	for _, t := range spec {
+		drafts = drafts || strings.HasPrefix(t, "draft-")
+	}
+	if a.Draft != "" && !drafts {
+		notes = append(notes, "the drafter file is not loaded: no draft-* speculation is on")
+	}
+	if a.Draft != "" && drafts {
+		if _, err := os.Stat(a.Draft); err != nil {
+			return Mind{}, &MindError{Status: 409, Code: "draft_unknown", Msg: "the drafter file is not there: " + err.Error()}
+		}
+		args = append(args, "--spec-draft-model", a.Draft)
+	}
+	if known["--fit"] { // the engine has fitted the shape itself: llama-server's own fitting (a trial context, ~1.3 s on a P40) is skipped
+		args = append(args, "--fit", "off")
+	}
+	if a.Threads > 0 {
+		args = append(args, "-t", fmt.Sprint(a.Threads))
+	}
+	args = append(args, a.Args...)
+	launchBin, numaNode := bin, -1
+	if a.NUMA {
+		if ad, ok := adapterOf(pic.Adapters, a.Cards[0]); ok {
+			if n, ok := numaNodeOf(ad.PCI); ok {
+				if nb, err := exec.LookPath("numactl"); err == nil {
+					numaNode = n
+					args = append([]string{fmt.Sprintf("--cpunodebind=%d", n), fmt.Sprintf("--membind=%d", n), bin}, args...)
+					launchBin = nb
+				} else {
+					notes = append(notes, "numa asked, but numactl is not installed")
+				}
+			}
+		}
+	}
+	slots := s.mindSlots(a.Name)
+	os.MkdirAll(slots, 0o755)
+	args = append(args, "--slot-save-path", slots+string(os.PathSeparator))
+	env := append([]string{}, s.cfg.ExtraEnv...)
+	if !metal {
+		env = append(env, "CUDA_DEVICE_ORDER=PCI_BUS_ID", "CUDA_VISIBLE_DEVICES="+strings.Join(uuids, ","))
+	}
+	logPath := filepath.Join(s.dir, "logs", "mind-"+a.Name+".log")
+	os.MkdirAll(filepath.Dir(logPath), 0o755)
+	sink, err := lifecycle.OpenLog(logPath)
+	if err != nil {
+		return Mind{}, err
+	}
+	s.minds.mu.Lock()
+	note := s.minds.notes[a.Name]
+	s.minds.mu.Unlock()
+	if s.minds.given == nil {
+		s.minds.given = map[string][2]int{}
+	}
+	if _, ok := s.minds.given[a.Name]; !ok {
+		s.minds.given[a.Name] = [2]int{a.Slots, a.Ctx}
+	}
+	mr := &mindRun{ask: a, inAir: map[int]int{}, Mind: Mind{Name: a.Name, Model: ans.Model, Path: ans.Path, Cards: append([]int(nil), a.Cards...), Shape: shape,
+		Phase: "starting", Port: port, Started: time.Now(), Log: logPath,
+		Sampler: samplerID, Spec: spec, Notes: notes, NUMA: max(numaNode, 0), DefaultSampler: a.DefaultSampler, profiles: profiles, projector: a.Projector != "", LastShape: note}, ready: make(chan struct{})}
+	url := fmt.Sprintf("http://127.0.0.1:%d", port)
+	var once sync.Once
+	settle := func(phase, why string) {
+		once.Do(func() {
+			s.minds.mu.Lock()
+			mr.Phase, mr.Why = phase, why
+			m := mr.Mind
+			s.minds.mu.Unlock()
+			s.say("minds", m.Name, m)
+			close(mr.ready)
+		})
+	}
+	listening := false
+	asking := make(chan struct{}, 1)
+	// watchdog for silence: a mind's server that says nothing for LoadTimeout while loading has hung
+	quiet := host.NewSilence(s.cfg.LoadTimeout, func() { settle("ended", "the server said nothing while loading") })
+	sink.OnLine(func(l string) {
+		quiet.Heard()
+		if !listening && saysListening(l) {
+			listening = true
+			mark("listening")
+		}
+		if !listening {
+			return
+		}
+		select { // up (or ended): no more asking
+		case <-mr.ready:
+			return
+		default:
+		}
+		select { // one /health a line at most, and only while none is asked
+		case asking <- struct{}{}:
+			go func() {
+				defer func() { <-asking }()
+				// Clock: a timeout on one call (the server's own /health, on this machine).
+				c := &http.Client{Timeout: 5 * time.Second}
+				if r, err := c.Get(url + "/health"); err == nil {
+					r.Body.Close()
+					if r.StatusCode == 200 {
+						quiet.Stop()
+						mark("up")
+						// the cache it kept at its last stop is laid back before the mind is
+						// served, so a first call finds its prefix there
+						s.minds.mu.Lock()
+						m := mr.Mind
+						s.minds.mu.Unlock()
+						refill := s.layBackMind(m, url, slots)
+						mark("laid back")
+						loadMu.Lock()
+						took := append(append([]Took(nil), load...), Took{"total", time.Since(t0).Seconds()})
+						loadMu.Unlock()
+						s.minds.mu.Lock()
+						mr.Load = took
+						s.minds.mu.Unlock()
+						settle("ready", "")
+						go s.rereadSlots(mr, url, refill)
+					}
+				}
+			}()
+		default:
+		}
+	})
+	if metal {
+		s.logf("mind %s: %s %s", a.Name, launchBin, strings.Join(args, " "))
+	} else {
+		s.logf("mind %s: CUDA_VISIBLE_DEVICES=%s %s %s", a.Name, strings.Join(uuids, ","), launchBin, strings.Join(args, " "))
+	}
+	proc, err := s.cfg.Group.Launch(lifecycle.Spec{Name: "llama-server", Path: launchBin, Args: args, Dir: filepath.Dir(bin), Env: llamaEnv(bin, env), Log: sink})
+	mark("spawn")
+	if err != nil {
+		quiet.Stop()
+		sink.Close()
+		return Mind{}, err
+	}
+	s.minds.mu.Lock()
+	mr.proc, mr.Pid = proc, proc.Pid
+	s.minds.m[a.Name] = mr
+	s.minds.mu.Unlock()
+	s.say("minds", a.Name, mr.Mind)
+	go func() {
+		<-proc.Done()
+		quiet.Stop()
+		sink.Close()
+		settle("ended", "the server ended while loading: "+lastLine(proc.Tail()))
+		s.minds.mu.Lock()
+		still := s.minds.m[mr.Name] == mr
+		if mr.Phase != "ended" {
+			mr.Phase, mr.Why = "ended", "the server ended"
+		}
+		m := mr.Mind
+		s.minds.mu.Unlock()
+		if still { // a mind stopped by StopMind is already said gone
+			s.say("minds", m.Name, m)
+		}
+	}()
+	select {
+	case <-mr.ready:
+	case <-ctx.Done(): // the caller left; the mind goes on loading
+	}
+	s.minds.mu.Lock()
+	m := mr.Mind
+	s.minds.mu.Unlock()
+	if m.Phase == "ready" {
+		gpu := ""
+		if ad, ok := adapterOf(pic.Adapters, m.Cards[0]); ok {
+			gpu = ad.Name
+		}
+		if seed, _, _, err := s.footprintFor(a.Model, a.Path, ans.KVType); err == nil {
+			s.minds.mu.Lock()
+			mr.seed, mr.gpu = seed, gpu
+			s.minds.mu.Unlock()
+			go s.calibrateMind(context.Background(), m, seed, gpu)
+		}
+	}
+	s.minds.mu.Lock()
+	defer s.minds.mu.Unlock()
+	return mr.Mind, nil
+}
+
+// StopMind is DELETE /engine/v1/minds/<name>: the server is stopped and the mind said gone.
+func (s *Supervisor) StopMind(name string) error {
+	s.minds.mu.Lock()
+	m, ok := s.minds.m[name]
+	if ok {
+		delete(s.minds.m, name)
+	}
+	s.minds.mu.Unlock()
+	if !ok {
+		return &MindError{Status: 404, Code: "mind_unknown", Msg: "no mind of that name"}
+	}
+	if m.proc != nil && !m.proc.Exited() {
+		if m.Phase == "ready" { // its prompt cache kept for the next time it is laid
+			s.saveMindSlots(m.Mind)
+		}
+		m.proc.Stop(10 * time.Second) // the lifecycle's own grace before a kill
+	}
+	s.endSeats(name)
+	s.sayGone("minds", name)
+	s.sayGone("health", name)
+	return nil
+}
+
+// stopMinds stops every mind, keeping each one's cache, as the engine ends.
+func (s *Supervisor) stopMinds() {
+	for _, m := range s.Minds() {
+		s.StopMind(m.Name)
+	}
+}
+
+// MindSampler is a ready mind's sampler profiles, for X-Easy-Sampler on its route.
+func (s *Supervisor) MindSampler(name string) (profiles map[string]catalog.SamplerProfile, policy, dflt string) {
+	policy = s.Sampler().Policy
+	s.minds.mu.Lock()
+	defer s.minds.mu.Unlock()
+	m, ok := s.minds.m[name]
+	if !ok {
+		return nil, policy, ""
+	}
+	return m.profiles, policy, m.DefaultSampler
+}
+
+// hasMTP reports whether a GGUF file carries a multi-token prediction head: its
+// <arch>.nextn_predict_layers above 0 (how llama.cpp is told a head is there, for draft-mtp).
+func hasMTP(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	g, err := gguf.ReadHeader(f, st.Size(), false)
+	if err != nil {
+		return false
+	}
+	n, _ := g.Meta[g.Meta["general.architecture"].Str+".nextn_predict_layers"].Int()
+	return n > 0
+}
+
+// numaNodeOf is the NUMA node a PCI device sits on (Linux: /sys/bus/pci/devices/<bus id>/numa_node);
+// false where the machine has one node or does not say.
+func numaNodeOf(pci string) (int, bool) {
+	if pci == "" {
+		return 0, false
+	}
+	b, err := os.ReadFile(filepath.Join("/sys/bus/pci/devices", strings.ToLower(pci), "numa_node"))
+	if err != nil {
+		return 0, false
+	}
+	var n int
+	if _, err := fmt.Sscan(strings.TrimSpace(string(b)), &n); err != nil || n < 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+// layBackMind restores each slot of m from the file its last stop saved (a file of another model
+// or shape is not there, by its name), and starts the mind's cache health count with what each
+// slot holds now, or why a saved context is not there.
+func (s *Supervisor) layBackMind(m Mind, url, slots string) (refill map[int][]int32) {
+	held, lost := map[int]int{}, map[int]string{}
+	refill = map[int][]int32{}
+	toks := slotTokens(slots)
+	for i := 0; i < m.Shape.Slots; i++ {
+		f := slotFile(m, i)
+		if _, err := os.Stat(filepath.Join(slots, f)); err != nil {
+			f = legacySlotFile(m, slots, i)
+		}
+		if f == "" {
+			if others := otherShapes(m, slots, i); len(others) > 0 {
+				lost[i] = fmt.Sprintf("the saved context of slot %d is of another model (%s), not laid back into this one", i, strings.Join(others, ", "))
+			}
+			continue
+		}
+		if n, ok := toks[f]; ok && n > m.Shape.CtxPerSlot {
+			lost[i] = fmt.Sprintf("the saved context of slot %d (%d tokens) does not fit a slot of %d tokens", i, n, m.Shape.CtxPerSlot)
+			continue
+		}
+		n, err := slotCallMind(url, "restore", f, i)
+		if err != nil && m.Shape.Slots > 0 {
+			// a slot file holds the cache in the server's own streams, one a slot: into another
+			// count of slots it is refused (n_stream mismatch). Its tokens are read again instead.
+			if t := slotFileTokens(filepath.Join(slots, f)); len(t) > 0 && len(t) <= m.Shape.CtxPerSlot {
+				s.logf("mind %s: slot %d not laid back from %s (%v): its %d tokens are read again", m.Name, i, f, err, len(t))
+				refill[i], held[i] = t, len(t)
+				continue
+			}
+		}
+		if err != nil {
+			s.logf("mind %s: %v", m.Name, err)
+			lost[i] = fmt.Sprintf("the saved context %s was not laid back: %v", f, err)
+		} else {
+			s.logf("mind %s: slot %d laid back from %s (%d tokens)", m.Name, i, f, n)
+			if n > 0 {
+				held[i] = n
+			}
+		}
+	}
+	s.healthLaid(m.Name, held, lost)
+	return refill
+}
+
+// slotFileTokens reads the tokens at the head of a llama-server slot file (magic "ggsq", version,
+// a count, then the server's token list: [-1, chunks, n, n tokens, ...] in this build, else n tokens).
+func slotFileTokens(path string) []int32 {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	var head [3]uint32
+	if binary.Read(f, binary.LittleEndian, &head) != nil || head[0] != 0x67677371 || head[2] > 1<<24 {
+		return nil
+	}
+	t := make([]int32, head[2])
+	if binary.Read(f, binary.LittleEndian, t) != nil {
+		return nil
+	}
+	if len(t) >= 3 && t[0] == -1 && int(t[2]) <= len(t)-3 {
+		t = t[3 : 3+t[2]]
+	}
+	for _, x := range t {
+		if x < 0 { // a picture's place, or a layout this does not know: not read again
+			return nil
+		}
+	}
+	return t
+}

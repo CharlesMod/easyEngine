@@ -38,6 +38,9 @@ var book = []event.Decl{
 	{Name: "client", Kind: event.Fact, Keyed: true, What: "a paired client seen in this life (key: its client id): {name, attachments}; attachments are its standing attachments' ids, said again when they change; never a token"},
 	{Name: "attachment", Kind: event.Fact, Keyed: true, What: "one use of the engine by a client (key: the attachment id): {attachment, name, key, client_id, local, presence, pid, slots: {want, min, given, first, pending, unserved}, ctx_per_slot: {asked, given}, server: {taken, not_taken, checked}, model, agent}; gone when it leaves"},
 	{Name: "wants", Kind: event.Fact, What: "the engine's wants, the attachments' merged: {slots, min_slots, ctx_max, ctx_floor, from, unserved: [{attachment, why}], vacant: [{first, count, key}], server}; vacant ranges are the running mind's slots whose attachment left"},
+	{Name: "minds", Kind: event.Fact, Keyed: true, What: "a mind laid on cards a caller chose (POST /engine/v1/minds; key: its name): {name, model, path, cards, shape, phase: starting|ready|ended, why, pid, port, started, log}; gone when it is stopped"},
+	{Name: "health", Kind: event.Reading, Keyed: true, What: "a mind's prompt cache count, said after each completion (key: the mind; the main model is main): {calls, cached, fresh, cold, misses, last_prompt, reuse}; GET /engine/v1/health has it by client and slot"},
+	{Name: "cache.miss", Kind: event.Happening, Keyed: true, What: "(key: the mind) a completion that read less of its prompt from the cache than it could have (reuse under the miss floor, with more fresh tokens than miss_fresh): {at, mind, client, slot, prompt, cached, fresh, could, reuse, why}"},
 	{Name: "mark", Kind: event.Happening, What: "a marker said from outside (a test, a client) to order what came before it: {what}"},
 }
 

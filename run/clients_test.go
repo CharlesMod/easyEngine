@@ -375,11 +375,12 @@ func TestClientServedFromVacantRange(t *testing.T) {
 	clQuiet(t, e, s, 1)
 	kc := newKid(t)
 	c, _ := clAttach(t, s, clReq("c", kc, false, clProf(2, 8192, 4096)))
-	if c.Resumed || c.Slots.Given != 2 || clFirst(c) != 0 {
+	if c.Resumed || c.Slots.Given != 2 {
 		t.Fatalf("c = %+v", c)
 	}
 	clQuiet(t, e, s, 1)
-	if w := s.Status().Wants; len(w.Vacant) != 0 {
+	// c takes the slot nobody keeps before a's kept ones: one of a's stays vacant for a's return
+	if w := s.Status().Wants; len(w.Vacant) != 1 || w.Vacant[0].Count != 1 || !strings.HasSuffix(w.Vacant[0].Key, "/a") {
 		t.Fatalf("vacant = %+v", w.Vacant)
 	}
 }

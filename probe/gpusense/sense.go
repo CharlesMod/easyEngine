@@ -80,7 +80,7 @@ func senseDarwin(ctx context.Context, s probe.Sources, goarch string, p *Picture
 	}
 	ram := int(n / mib)
 	p.Adapters = append(p.Adapters, Adapter{Index: 0, Vendor: "apple", Name: name,
-		DedicatedMiB: ram * 70 / 100, UsedMiB: -1, Integrated: true, Unified: true, Source: "sysctl"})
+		DedicatedMiB: probe.AppleGPUMiB(ram, probe.WiredLimitMiB(ctx, s)), UsedMiB: -1, Integrated: true, Unified: true, Source: "sysctl"})
 	p.Sources["sysctl"] = "ok"
 }
 

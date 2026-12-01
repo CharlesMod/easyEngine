@@ -903,6 +903,20 @@ newcomer's first allocations come out of free memory. Signals 1 and 2 come befor
 allocation. Nothing here can hold the allocation itself. That would take a Vulkan layer or an
 eBPF probe on the driver's allocation ioctl, and neither is built.
 
+**Windows and macOS, what is read.** `easy-engine yield-look` prints once, as JSON, what the OS
+layer sees on a machine. Windows: no device-open event; the 1 s level reads the GPU Process
+Memory counters per process and adapter (1 MiB resolution, newcomers at `--yield-min-mib`), and
+`Under` walks parent pids from a process snapshot, so the engine's llama-server is not counted.
+macOS (Apple silicon, unified memory, no root): no per-process GPU memory exists, and no event.
+The 1 s level runs `ioreg` twice: the GPU's clients (`AGXDeviceUserClient`,
+`IOGPUDeviceUserClient`; each `IOUserClientCreator` is "pid N, name") give one row per client at
+0 MiB, under `--yield-min-mib`, and no opener is counted (on a Mac nearly every application
+opens the GPU, so an open is no sign of use, unlike /dev/nvidia's on Linux); and the accelerator's
+`In use system memory` gives one row, pid -1 "others on the GPU", for the whole GPU (bytes,
+kept in whole MiB). The engine's own share is inside that row; the baseline absorbs it, and
+growth beyond `--yield-floor-mib` (128) counts as another application. Launchers (Steam's
+registry) stay as before: Windows on the registry change, macOS on registry.vdf's change.
+
 **Baseline.** This is what holds the card when the watch starts, when nothing of the engine's
 is loaded, and again after each resume. A process whose pid changes under the same name, at no
 more memory than before, keeps its place in the baseline. Never counted: the engine and its
@@ -2230,6 +2244,166 @@ media ones, `common/arg.cpp` `set_env` lines):
 `LLAMA_ARG_VIDEO_TIMESTAMP_INTERVAL` 2646, `LLAMA_ARG_VIDEO_FFMPEG_DIR` 2653,
 `LLAMA_ARG_MEDIA_ALLOW_PRIVATE_URLS` 3696, and `LLAMA_MEDIA_MARKER`
 (`server-common.cpp` 200; it has no flag).
+
+### 7m. More than one card
+
+A machine with two or more cards can use each of them. The engine's own mind is as it was: one
+card, chosen as section 4 says, its clients, its yield, its routes. Beside it, a caller on this
+machine or with the owner's key (a paired token is refused, `scope.go`) may:
+
+- `GET /engine/v1/cards`: each discrete card: `index`, `name`, `uuid`, `pci`, `total_mib`,
+  `used_mib`, `free_mib` (what a model may take now: the total less others, the host's share and
+  the margin, as the plan counts them), `reserve`, `engine` (the engine's own mind's card),
+  `minds` (the minds laid on it) and `processes`; and `engine_card`.
+- `POST /engine/v1/fit {model: catalogue id | path: absolute GGUF path, ctx_per_slot, slots,
+  kv_type, cards}`: whether the model fits at that context, whole on each card alone (`alone`)
+  and across all the cards (`across`), or on the cards named. Each verdict is `{cards, fits: yes|no,
+  why, limit, shape, need_mib, free_mib}`; `shape.split` says the layout plainly: `none` (whole on
+  one card), `cards` (across cards, layer by layer: llama.cpp `--split-mode layer`), `processor`
+  (part in host memory). A split's `shape.cards` gives each card's share and predicted MiB. The
+  figures are predicted (`basis`): a split across cards is priced as the one-card shape spread by
+  each card's budget, each card paying its own fixed part, scratch and compute buffer
+  (`fit.ChooseCards`, `fit.CardOverhead`).
+- `POST /engine/v1/minds {name, model | path, ctx_per_slot, slots, kv_type, cards}`: lays the model
+  on those cards as its own llama-server, held to them (`CUDA_VISIBLE_DEVICES` the cards' UUIDs in
+  order; one card `--split-mode none`, several `--split-mode layer --tensor-split` by share,
+  `--main-gpu 0`). The answer comes once the server is ready (its own lines, then `/health`) or has
+  ended: `{name, model, path, cards, shape, phase: ready|ended, why, pid, port, started, log}`. A
+  mind that would not fit is refused 409 `too_big` with its `fit`. Served at `/minds/<name>/...`
+  (the server's own routes: `/minds/a/v1/chat/completions`). `GET /engine/v1/minds` lists them;
+  `DELETE /engine/v1/minds/<name>` stops one. The fact `minds` (keyed by name) says each change.
+  A mind uses the installed llama.cpp build, else any build unpacked under `backends/`.
+  `serve --minds FILE` lays a JSON list of such asks once the engine listens (a service that
+  should come up with its models), one after another; one that cannot be laid is noted in status
+  errors and the rest go on.
+
+A mind keeps its prompt cache across a stop: `DELETE minds/<name>` and the engine's own end save each
+slot (`--slot-save-path` under `contexts/minds/<name>/`, a file named by the model file, the context
+and the slot), and a mind laid again with the same file and context lays it back once ready. A
+mind on one card is measured once ready (its card memory read, `Config.Measure`) and the reading
+kept in the calibration book, keyed by the file's path and size, the card's name and the build; a
+later `fit` of that file on a card of that name is then `basis: measured`.
+
+A mind takes attachments of its own: `POST /minds/<name>/engine/v1/attach` with the engine's attach
+body (`{name, hold, profile: {slots, min_slots, ctx_per_slot}}`) answers the engine's attach view
+(`attachment`, `slots: {want, min, given, first, why}`, `ctx_per_slot`), held open as NDJSON with
+`hold` (the view, then `{"end": word}`; its close is the leave), or left with `DELETE
+/minds/<name>/engine/v1/attach/<id>`. A call naming the attachment in `X-Easy-Client` numbers its
+slots from 0 in `id_slot` and is sent to the mind's slot it stands for (`slot_out_of_range` past its
+count). It is given as many of `slots` as are free; with fewer free than `min_slots` it shares the least
+shared held slots rather than wait (said in `slots.why`: "slot N shared with X: no free slot"), as
+every call shared a mind's slots before attachments. A slot is kept for the name that held it last, saved as `kept.json` beside the saved
+contexts: a name gets its own kept slots back first, then slots nobody keeps, and another name's
+kept slot only when none is left, which is said on the taker's first miss ("slot N taken from client
+X: no free slot"). The same name attaching again from the same caller is the same attachment.
+
+What a mind does not do yet: yield to a game, or count in the engine's own plan beyond the memory it holds (the engine's mind sees
+it as others on its card).
+
+### 7n. Prompt cache health
+
+Every completion the engine passes on, to the main model (`main`) or to a mind (`/minds/<name>/`),
+is counted from the reply's own `timings` (llama-server's `cache_n`, `prompt_n`, `predicted_n`, in a
+whole reply or a stream's last event): per mind, per client (the caller's identity, with its
+attachment `X-Easy-Client` when it names one) and per slot (the request's `id_slot`, else `none`).
+
+A call's reuse is `cache_n / min(its prompt, what that slot held after its last call)`; for a call
+naming no slot, what that client's last call left. A **miss** is reuse under `--miss-floor` (0.5)
+with more than `--miss-fresh` (256) tokens read fresh, when there was something to reuse: an
+earlier call on the slot since the mind was laid, or a saved context laid back (a slot laid back
+counts what it holds; one whose saved context could not be laid back, or is of another model or
+shape, is weighed against the whole prompt). A first call with nothing to reuse is `cold`, never a
+miss. A miss says why where the engine can tell: the slot was last used by another client; the
+call named no slot and another client called since; a saved context was not laid back, or is of
+another shape or model; else the prompt changed at its front after `cache_n` tokens (the engine
+cannot see further).
+
+- `GET /engine/v1/health`: `{miss_floor, miss_fresh, minds: {<name>: {calls, cached, fresh, cold,
+  misses, last_prompt, reuse, laid, clients: {...}, slots: {...}}}, misses: [the last 20]}`. A paired
+  token may ask it and reads only its own clients' figures and misses.
+- The reading `health` (keyed by mind) stands with each mind's counts; the happening `cache.miss`
+  says each miss; the log has a `cache miss:` line for each.
+- `easy-engine health [--json]` prints it short.
+
+The counts start again when a mind is laid or the main model's server comes up.
+
+### 7o. Re-forming a mind while the engine runs
+
+`POST /engine/v1/minds/<name>/shape {"slots": n, "ctx_per_slot": c, "drain_s": bound}` re-forms a
+running mind into another split of its cards; `easy-engine shape <mind> [<slots> <ctx> [<drain s>]]`
+says the shape (and slots busy, calls in the air, calls held) or re-forms it.
+
+- The door: from the call on, a new call to `/minds/<name>/...` waits at the engine's door (it is
+  not refused); the same door holds calls while a mind is being laid at all (POST, or serve
+  --minds at start), so a client sees no 404 for a mind that is coming up. A mind that is only
+  named (lazy, stopped) still answers 404, and the `minds` fact on the event stream says each phase.
+- Calls in the air land first, up to `drain_s` (default 120 s); a call still in the air then is cut
+  off and counted (`cut_off`). Attachments are not calls in the air.
+- Every slot is saved (`<model>-slot<i>.bin`, its tokens in `slots.json`), the server is laid again
+  in the new shape, and each saved slot whose tokens fit the new slot is laid back: by restore when
+  the slot count is the same (llama-server's file holds one stream a slot; another count refuses it,
+  "n_stream mismatch"), else its tokens are read again into the slot in the background once the door
+  opens (a call to that slot waits behind it in the server's queue). Files of slots beyond the new
+  count stay for a wider shape later. Files named the old way (`<model>-<ctx>-<i>.bin`) are laid back once.
+- When the slot count changes, each attachment keeps its slots still there (slot i stays i; calls naming a lost one share those kept); one left with none ends (`mind_reshaped`).
+- A shape that does not fit puts the old one back (409, `put_back`, `why`).
+- The new shape is written into serve `--minds FILE` (`FILE.prev` the one before), so the next
+  start lays it.
+- The fit is asked before the stop: a shape that needs more than the card's free memory plus what
+  the mind holds is refused at once, with no outage.
+- The door's order: completions go to the server at most one a slot; the rest wait at the door,
+  lowest `X-Easy-Priority` first (none: 0), then first come. A saved slot read again after a
+  slot-count change gives way to any call that needs its slot (the reading is cancelled).
+- A mind laid with `"shape": "free"` is re-formed by the engine itself: (wider) a completion the
+  server refuses as longer than a slot (exceed_context_size_error) re-forms the mind to the most
+  slots of the same total room that hold it with head room (max(n/4, 2048)), and is sent again;
+  (narrower) with every slot busy, calls waiting and a call landed since the last laying: back to
+  the shape it was given (laid or last asked) when it is wider than that now; else, with as many
+  waiting as there are slots, twice the slots of half the room (at most 16). What the narrower
+  slot must hold with head room is the widest call in the air or waiting (guessed from its body,
+  four bytes a token, 512 a picture), not a kept cache: a kept cache too long for the new slots
+  is let go. A rule that holds a narrowing back is said once in the log ("not narrowed ...:
+  why"). Each re-forming is in the log, in the mind's `last_shape {at, from, to, why, auto,
+  put_back, took_s}` on the minds fact, and in `easy-engine shape <mind>`.
+- A mind's card memory is read at ready, again after its first calls and every 64th: the book
+  keeps the highest, and a ready reading carries what calls were seen to add (at least 256 MiB
+  for a mind with a projector), so a fit packed by margin_mib leaves room for a picture.
+- The answer: `{mind, from, to, put_back, why, held, cut_off, drain_bound_s, saved, kept, steps:
+  [{step, s}], took_s}`; each laying's steps are also `load` on the mind in `GET /engine/v1/minds`,
+  beside `in_flight`, `held` and `slots_now: [{id, busy}]`.
+
+### 7p. Minds on a Mac (Apple silicon)
+
+- **The card.** Apple silicon's one GPU is card 0 (`GET /engine/v1/cards`, fit, minds' `cards: [0]`).
+  Its size is what Metal may wire: `iogpu.wired_limit_mb` when set, else macOS's default of two
+  thirds of the RAM up to 36 GiB and three quarters above (llama.cpp's `--list-devices` says the
+  same). What others hold on it is that size less what macOS can give: the larger of vm_stat's
+  free+inactive+speculative pages and `kern.memorystatus_level` (memory_pressure's "free
+  percentage") of the RAM. It has no UUID and a mind on it gets no CUDA variables.
+- **The build.** The catalogue's pin for `metal-mac-arm64` is a download. A Mac may build
+  llama.cpp itself (Metal on, static, one file) and put it in place:
+  `easy-engine import-build --id metal-mac-arm64 --tag b12651 PATH` copies it to
+  `backends/metal-mac-arm64@b12651/`, smoke-tests it (`--version`; `--list-devices` naming Metal,
+  "MTL0" in b12651), selects it and marks it `.imported`: an imported build is never moved to the
+  catalogue's pin. A folder (a build with its shared libraries) is copied flat.
+- **Giving way** (`--yield-to-games`, run/mindyield.go). The engine's own yield (§ yield) watches the
+  engine's own model server; on a Mac the minds give way too. Once a second, against what the
+  readings were when the minds were last all ready: macOS's pressure level at critical
+  (`kern.memorystatus_vm_pressure_level` 4), the free level 10 points or more under what it was,
+  or the whole GPU's "In use system memory" (IOAccelerator) 1 GiB or more over it. Two readings in
+  a row stop every running mind with its slots saved. They are laid again (slots laid back) once,
+  for `--yield-steady`, the readings with the minds' share put back in thought are what they were:
+  the pressure under critical, the free level less the minds' share (what they had wired, as
+  points of the RAM) within 5 points, the GPU within half a GiB of what the others held. "warn"
+  alone does not count: a 16 GB Mac with its person's apps and a 4B laid goes to warn and back
+  by itself. Every step is a `yield (minds):` line in the log. Calls while the minds are away find
+  no mind (they are not held at the door).
+- Measured on an M4 Air (16 GB), Qwen3.8-4B Q4_K_M as `bees`, 2 x 16384 q8_0: 28-30 tok/s, first
+  token 80-300 ms (warm). A stand-in wiring 2 GiB for the GPU: gave way 1.0 s after it held (the
+  free level fell 12 points first), stopped in 0.2 s, back 10 s after it let go, first call after
+  76-103 ms from the laid-back cache. A stand-in holding 3 GiB of random bytes (zero pages are
+  compressed to nothing): gave way at 33% free (was 51%), stayed away while it held, back 10 s
+  after.
 
 ## 8. Game profile
 

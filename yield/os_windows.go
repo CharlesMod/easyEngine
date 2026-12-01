@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 
@@ -48,10 +49,37 @@ func registryLaunches(r SteamRegistry) []Launch {
 	return []Launch{{Kind: "steam-registry", AppID: strconv.FormatUint(uint64(id), 10)}}
 }
 
+// Openers: Windows has no device-open event; the per-process rows of the GPU Process Memory
+// counters (read on the 1 s level, newcomers at MinNew) are the newcomer signal.
 func (o *windowsOS) Openers(func(int) bool) map[int]string { return nil }
-func (o *windowsOS) Under(int, int) bool                   { return false }
-func (o *windowsOS) Adapter(string)                        {}
-func (o *windowsOS) Close()                                {}
+
+// Under walks pid's parents through one process snapshot (a pid whose parent has gone is not
+// followed further).
+func (o *windowsOS) Under(pid, anc int) bool {
+	if pid <= 0 || anc <= 0 {
+		return false
+	}
+	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return false
+	}
+	defer windows.CloseHandle(snap)
+	parent := map[int]int{}
+	var e windows.ProcessEntry32
+	e.Size = uint32(unsafe.Sizeof(e))
+	for err = windows.Process32First(snap, &e); err == nil; err = windows.Process32Next(snap, &e) {
+		parent[int(e.ProcessID)] = int(e.ParentProcessID)
+	}
+	for i := 0; i < 64 && pid > 0; i++ {
+		pid = parent[pid]
+		if pid == anc {
+			return true
+		}
+	}
+	return false
+}
+func (o *windowsOS) Adapter(string) {}
+func (o *windowsOS) Close()         {}
 
 // AppID reads the steam_appid.txt next to the process's executable ("" when there is none or
 // the process cannot be opened).

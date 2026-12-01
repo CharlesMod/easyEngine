@@ -98,7 +98,7 @@ func ProbeWith(ctx context.Context, s Sources) (Hardware, error) {
 	case "darwin":
 		if goarch == "arm64" && hw.RAMTotalMiB > 0 {
 			hw.GPUs = append(hw.GPUs, GPU{Index: 0, Vendor: "apple", Name: hw.CPUName,
-				VRAMTotalMiB: hw.RAMTotalMiB * 70 / 100, UnifiedMemory: true, Source: "sysctl"})
+				VRAMTotalMiB: AppleGPUMiB(hw.RAMTotalMiB, WiredLimitMiB(ctx, s)), UnifiedMemory: true, Source: "sysctl"})
 		}
 	case "windows":
 		hw.GPUs = append(hw.GPUs, windowsGPUs(ctx, s, hw.GPUs)...)
@@ -389,12 +389,65 @@ func probeDarwinHost(ctx context.Context, s Sources, hw *Hardware) error {
 	if vm, err := s.Run(ctx, "vm_stat"); err == nil {
 		hw.RAMAvailMiB = ParseVMStat(string(vm))
 	}
+	// macOS's own figure of the memory it can give without pressure (memory_pressure's "free
+	// percentage": free, and what it can reclaim or compress), above vm_stat's free+inactive
+	// pages on a machine that has been up a while (57% against 30% of 16 GB on an M4 Air).
+	if pct := MemoryLevel(ctx, s); pct > 0 && hw.RAMTotalMiB > 0 {
+		hw.RAMAvailMiB = max(hw.RAMAvailMiB, hw.RAMTotalMiB*pct/100)
+	}
 	if hw.Arch == "amd64" {
 		if f, err := s.Run(ctx, "sysctl", "-n", "machdep.cpu.leaf7_features"); err == nil {
 			hw.AVX2 = strings.Contains(strings.ToUpper(string(f)), "AVX2")
 		}
 	}
 	return nil
+}
+
+// AppleGPUMiB is what Metal lets one GPU wire on Apple silicon (its recommendedMaxWorkingSetSize):
+// the iogpu.wired_limit_mb a person set, else macOS's default of two thirds of the RAM up to
+// 36 GiB and three quarters above. llama.cpp's Metal backend reports the same total
+// (--list-devices: "MTL0: Apple M4 (12288 MiB, ...)" with the limit at 12288).
+func AppleGPUMiB(ramMiB, wiredLimitMiB int) int {
+	if wiredLimitMiB > 0 {
+		return min(wiredLimitMiB, ramMiB)
+	}
+	if ramMiB <= 36*1024 {
+		return ramMiB * 2 / 3
+	}
+	return ramMiB * 3 / 4
+}
+
+// WiredLimitMiB reads iogpu.wired_limit_mb (0: unset or unreadable, macOS's default holds).
+func WiredLimitMiB(ctx context.Context, s Sources) int {
+	out, err := s.Run(ctx, "sysctl", "-n", "iogpu.wired_limit_mb")
+	if err != nil {
+		return 0
+	}
+	n, _ := strconv.Atoi(strings.TrimSpace(string(out)))
+	return max(n, 0)
+}
+
+// MemoryLevel reads kern.memorystatus_level, the percent of memory macOS counts free (0: unreadable).
+func MemoryLevel(ctx context.Context, s Sources) int {
+	out, err := s.Run(ctx, "sysctl", "-n", "kern.memorystatus_level")
+	if err != nil {
+		return 0
+	}
+	n, _ := strconv.Atoi(strings.TrimSpace(string(out)))
+	if n < 0 || n > 100 {
+		return 0
+	}
+	return n
+}
+
+// PressureLevel reads kern.memorystatus_vm_pressure_level: 1 normal, 2 warn, 4 critical (0: unreadable).
+func PressureLevel(ctx context.Context, s Sources) int {
+	out, err := s.Run(ctx, "sysctl", "-n", "kern.memorystatus_vm_pressure_level")
+	if err != nil {
+		return 0
+	}
+	n, _ := strconv.Atoi(strings.TrimSpace(string(out)))
+	return n
 }
 
 var vmPageSize = regexp.MustCompile(`page size of (\d+) bytes`)

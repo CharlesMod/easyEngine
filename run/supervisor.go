@@ -319,7 +319,14 @@ type Supervisor struct {
 	agent agentMgr
 	// clients is the attachments and the running mind's slot map (run/clients.go).
 	clients clientReg
-	wg      sync.WaitGroup
+	// minds are the models laid on cards a caller chose, beside the engine's own (run/minds.go).
+	minds mindReg
+	// health is the prompt cache count of every mind and the main model (health.go).
+	health healthReg
+	// seats is the attachments on minds (mindseats.go).
+	seats seatReg
+
+	wg sync.WaitGroup
 }
 
 // New builds a supervisor. Call Run to start the watchdog.
@@ -389,6 +396,9 @@ func (s *Supervisor) addError(format string, a ...any) {
 }
 
 func (s *Supervisor) setPhaseLocked(phase, msg string) {
+	if phase == "ready" && s.phase != "ready" { // a model server up anew: its slots begin empty
+		s.healthLaid("main", nil, nil)
+	}
 	s.phase, s.message = phase, msg
 	s.say("phase", "", map[string]string{"phase": phase, "message": msg})
 	s.refreshLocked()
@@ -862,6 +872,8 @@ func (s *Supervisor) Run() {
 	if s.cfg.Yield != nil {
 		s.wg.Add(1)
 		go func() { defer s.wg.Done(); s.yieldLoop() }()
+		s.wg.Add(1) // the minds give way too, on every system (mindyield.go)
+		go func() { defer s.wg.Done(); s.mindYieldLoop() }()
 	}
 }
 
@@ -929,6 +941,7 @@ func (s *Supervisor) Shutdown() {
 		lc()
 	}
 	s.stopAgent()
+	s.stopMinds() // each mind's cache kept for the next time it is laid (run/minds.go)
 	s.opMu.Lock()
 	// said before the stop: a request that arrives now is answered at once, never proxied to a
 	// server being stopped, and the held ones end (api answers "stopping" when the hub closes)
@@ -1244,6 +1257,12 @@ func freePort() (int, error) {
 }
 
 func nvidiaMeasure(ctx context.Context, pid int) (int, error) {
+	if mib, ok := gpusense.NVMLProcMiB(pid); ok { // NVML in place: no nvidia-smi started
+		if mib == 0 {
+			return 0, errors.New("pid not listed")
+		}
+		return mib, nil
+	}
 	out, err := exec.CommandContext(ctx, "nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits").Output()
 	if err != nil {
 		return 0, err

@@ -141,6 +141,20 @@ var entries = map[string]entry{
 		}
 		return v, ft.largest(f.s.Slots, f.s.CtxPerSlot, f.s.NCpuMoe), err
 	}},
+	"ChooseCards": {room: true, wants: true, fp: true, call: func(f feed) (float64, float64, error) {
+		// One room is Choose on it: the shape it answers is priced as Choose's is.
+		cs, err := ChooseCards(f.fp, []Room{f.room}, []int{0}, f.w)
+		return shapePrice(f.fp, cs.Shape, err)
+	}},
+	"CardOverhead": {fp: true, call: func(f feed) (float64, float64, error) {
+		// What a card holds beyond its share, for a context of 4096 tokens, from the settled price;
+		// a footprint settle refuses is NaN, and Need says why.
+		if math.IsNaN(CardOverhead(f.fp, 4096)) {
+			_, _, err := f.fp.Need(Shape{Slots: 1, CtxPerSlot: 4096})
+			return 0, 0, err
+		}
+		return 0, 0, nil
+	}},
 	"Seed": {name: true, call: func(f feed) (float64, float64, error) { _, _, err := Seed(refInfo(), f.kv); return 0, 0, err }},
 	"SeedFromBytes": {name: true, call: func(f feed) (float64, float64, error) {
 		_, err := SeedFromBytes(10<<30, true, f.kv)
@@ -156,6 +170,9 @@ var entries = map[string]entry{
 	}},
 	"KVBytes": {name: true, call: func(f feed) (float64, float64, error) { _, err := KVBytes(f.kv); return 0, 0, err }},
 
+	"CardsArgs":             {why: "renders a cards shape's flags; prices nothing"},
+	"CardsShape.String":     {why: "prints a cards shape"},
+	"SplitOf":               {why: "names a shape's layout from its fields; prices nothing"},
 	"Args":                  {why: "renders a shape's flags; prices nothing"},
 	"BookKey":               {why: "joins three names"},
 	"DefaultMargin":         {why: "a share of a card total it is handed, not a room"},

@@ -41,13 +41,19 @@ func SplitOf(s Shape) string {
 // CardOverhead is what every card of a layer split holds beyond its share of the weights and the
 // cache: the fixed load that is not weights (base and output buffers), the runtime scratch and the
 // compute buffer that grows with the context. Each card of the split keeps its own, so a split
-// over n cards takes n-1 of them more than the shape on one card.
+// over n cards takes n-1 of them more than the shape on one card. The per-token price is taken
+// from the settled footprint (fig.perToken); a footprint settle refuses is NaN, never a price.
 func CardOverhead(fp Footprint, ctxTotal int) float64 {
+	st, err := settle(&fp, nil, nil, nil)
+	if err != nil {
+		return math.NaN()
+	}
+	_, compute := st.fp.perToken(false)
 	nonWeights := fp.FixedMiB - fp.WeightsMiB
 	if fp.WeightsMiB <= 0 || nonWeights < 0 {
 		nonWeights = 512 // a footprint with no weight figure: a conservative fixed part
 	}
-	return nonWeights + fp.ScratchMiB + fp.ComputePerTokenMiB*float64(ctxTotal)
+	return nonWeights + fp.ScratchMiB + compute*float64(ctxTotal)
 }
 
 // ChooseCards picks a shape for fp across the cards whose rooms are given, cards[i] naming

@@ -334,7 +334,7 @@ func (s *Supervisor) reformMind(name string, in ShapeAsk, why string, auto bool)
 	if drained != nil {
 		select {
 		case <-drained:
-		// Clock: a moment the caller chose (drain_s): calls still in the air then are cut off.
+		// Clock: a named moment, the one the caller chose (drain_s): calls still in the air then are cut off.
 		case <-time.After(time.Duration(out.DrainMax * float64(time.Second))):
 			s.minds.mu.Lock()
 			out.CutOff = m.InFlight

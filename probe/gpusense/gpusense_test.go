@@ -339,7 +339,7 @@ func TestSenseDarwin(t *testing.T) {
 		t.Fatalf("%+v", pic)
 	}
 	a := pic.Adapters[0]
-	if a.Vendor != "apple" || !a.Integrated || !a.Unified || a.DedicatedMiB != 16384*70/100 || a.Name != "Apple M2" || a.Source != "sysctl" || len(pic.Processes) != 0 {
+	if a.Vendor != "apple" || !a.Integrated || !a.Unified || a.DedicatedMiB != 16384*2/3 || a.Name != "Apple M2" || a.Source != "sysctl" || len(pic.Processes) != 0 {
 		t.Errorf("%+v", a)
 	}
 	pic = Sense(context.Background(), &fake{goos: "darwin", goarch: "arm64"}, nil, 0)

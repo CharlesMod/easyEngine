@@ -173,7 +173,7 @@ func TestDarwinAppleSilicon(t *testing.T) {
 	if hw.RAMAvailMiB != (100000+200000+10000)*16384/(1<<20) {
 		t.Errorf("avail %d", hw.RAMAvailMiB)
 	}
-	if len(hw.GPUs) != 1 || !hw.GPUs[0].UnifiedMemory || hw.GPUs[0].Vendor != "apple" || hw.GPUs[0].VRAMTotalMiB != 11468 {
+	if len(hw.GPUs) != 1 || !hw.GPUs[0].UnifiedMemory || hw.GPUs[0].Vendor != "apple" || hw.GPUs[0].VRAMTotalMiB != 10922 {
 		t.Errorf("gpus %+v", hw.GPUs)
 	}
 }

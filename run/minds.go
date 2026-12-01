@@ -105,7 +105,7 @@ type Mind struct {
 	NUMA    int      `json:"numa_node,omitempty"`
 	// DefaultSampler is the profile a call naming none gets.
 	DefaultSampler string `json:"default_sampler,omitempty"`
-	// Load is how long each step of its last laying took, in order (fit, cards, flags, spawn,
+	// Load is how long each step of its last laying took, in order (fit, cards, flags, launch,
 	// listening, up, laid back, total).
 	Load []Took `json:"load,omitempty"`
 	// InFlight is the calls in the air through /minds/<name>/; Held the calls waiting at its door
@@ -692,7 +692,7 @@ func (s *Supervisor) StartMind(ctx context.Context, a MindAsk) (Mind, error) {
 		s.logf("mind %s: CUDA_VISIBLE_DEVICES=%s %s %s", a.Name, strings.Join(uuids, ","), launchBin, strings.Join(args, " "))
 	}
 	proc, err := s.cfg.Group.Launch(lifecycle.Spec{Name: "llama-server", Path: launchBin, Args: args, Dir: filepath.Dir(bin), Env: llamaEnv(bin, env), Log: sink})
-	mark("spawn")
+	mark("launch")
 	if err != nil {
 		quiet.Stop()
 		sink.Close()

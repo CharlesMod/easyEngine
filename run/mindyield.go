@@ -186,7 +186,8 @@ func (s *Supervisor) mindYieldLoop() {
 	defer o.Close()
 	memDrop := unifiedMemDropPct
 	darwin := runtime.GOOS == "darwin"
-	// the level's read: no platform says "memory was taken on a card" as an event
+	// watchdog for silence: no platform raises an event when another program takes card memory, so
+	// the minds' reading is taken each second (a clock by necessity)
 	t := time.NewTicker(every)
 	defer t.Stop()
 	var (

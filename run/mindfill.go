@@ -150,10 +150,12 @@ func (s *Supervisor) pickCtx(ctx context.Context, a MindAsk, credit int) (int, F
 	}
 	c := cf.Shape.CtxPerSlot
 	if c >= hi {
+		s.logPick(a, c, hi, cf)
 		return c, ans, nil
 	}
 	stepped := a.CtxFloor + (c-a.CtxFloor)/ctxStep*ctxStep
 	if stepped == c || stepped < a.CtxFloor {
+		s.logPick(a, c, hi, cf)
 		return c, ans, nil
 	}
 	q.Ctx, q.CtxFloor = stepped, 0
@@ -162,9 +164,22 @@ func (s *Supervisor) pickCtx(ctx context.Context, a MindAsk, credit int) (int, F
 		return 0, ans, err
 	}
 	if cf2 := fitOf(ans2); cf2 != nil && cf2.Fits == "yes" {
+		s.logPick(a, stepped, hi, cf2)
 		return stepped, ans2, nil
 	}
+	s.logPick(a, c, hi, cf)
 	return c, ans, nil
+}
+
+// logPick says in the engine's log what a ranged mind was laid at and why: the ctx, what the fit
+// says it takes, the room it was held to, and where each figure came from.
+func (s *Supervisor) logPick(a MindAsk, ctx, hi int, cf *CardFit) {
+	need := 0
+	if cf.Shape != nil {
+		need = cf.Shape.VRAMMiB
+	}
+	s.logf("mind %s: ctx %d picked in [%d, %d]: needs %d MiB (%s) of %d MiB free after the margin; %s",
+		a.Name, ctx, a.CtxFloor, hi, need, cf.Basis, cf.FreeMiB, cf.Source)
 }
 
 // StartMind is POST /engine/v1/minds. For a mind of a ctx range whose laying ran out of memory
@@ -285,4 +300,54 @@ func (s *Supervisor) growMind(name string) {
 	if err == nil && r.PutBack {
 		s.capCtx(name, target-ctxStep)
 	}
+}
+
+// marginOf is the margin a room leaves free: its own, or the default of the card.
+func marginOf(r fit.Room) int {
+	if r.Margin < 0 {
+		return 0
+	}
+	if r.Margin == 0 {
+		return fit.DefaultMargin(r.VRAMTotal)
+	}
+	return r.Margin
+}
+
+// slopeFromReadings is the footprint with the per-token cost the book's readings show, where two
+// readings of this shape (same slots and cache type, on the card whole) at ctx 8192 or more apart
+// say it is steeper than the seed's: the estimate's slope is the seed's, and a fixed part read at
+// one ctx carries it to a larger one a few MiB per thousand tokens short, which at the edge of the
+// card is an out-of-memory. The slope is only ever raised, and the fixed part is anchored so the
+// larger reading is exactly met.
+func slopeFromReadings(fp fit.Footprint, rs []fit.Reading, w fit.Wants) (fit.Footprint, bool) {
+	var lo, hi *fit.Reading
+	for i := range rs {
+		r := &rs[i]
+		if r.CPUOnly || r.NCpuMoe != 0 || r.CPULayers != 0 || r.Slots != w.Slots || r.KVType != w.KVType || r.VRAMMiB <= 0 {
+			continue
+		}
+		if lo == nil || r.CtxPerSlot < lo.CtxPerSlot {
+			lo = r
+		}
+		if hi == nil || r.CtxPerSlot > hi.CtxPerSlot {
+			hi = r
+		}
+	}
+	if lo == nil || hi == nil || hi.CtxPerSlot-lo.CtxPerSlot < 8192 {
+		return fp, false
+	}
+	slope := float64(hi.VRAMMiB-lo.VRAMMiB) / float64((hi.CtxPerSlot-lo.CtxPerSlot)*w.Slots)
+	cur := fp.PerTokenMiB + fp.ComputePerTokenMiB
+	if slope <= cur {
+		return fp, false
+	}
+	adj := fp
+	adj.PerTokenMiB += slope - cur
+	at := fit.Shape{Slots: hi.Slots, CtxPerSlot: hi.CtxPerSlot, KVType: hi.KVType}
+	need, _, err := adj.Need(at)
+	if err != nil {
+		return fp, false
+	}
+	adj.FixedMiB += float64(hi.VRAMMiB) - need
+	return adj, true
 }

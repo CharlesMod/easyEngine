@@ -63,3 +63,32 @@ func TestMTPSeedPinsBonfire(t *testing.T) {
 		t.Fatal("a mind without draft-mtp changed")
 	}
 }
+
+func TestSlopeFromReadings(t *testing.T) {
+	fp := fit.Footprint{FixedMiB: 12794, PerTokenMiB: 0.0230}
+	w := fit.Wants{Slots: 1, KVType: "q8_0"}
+	rs := []fit.Reading{
+		{Slots: 1, CtxPerSlot: 65536, KVType: "q8_0", VRAMMiB: 14400},
+		{Slots: 1, CtxPerSlot: 81920, KVType: "q8_0", VRAMMiB: 14880},
+	}
+	adj, ok := slopeFromReadings(fp, rs, w)
+	if !ok {
+		t.Fatal("a steeper measured slope was not used")
+	}
+	if n, _, _ := adj.Need(fit.Shape{Slots: 1, CtxPerSlot: 81920, KVType: "q8_0"}); int(n+0.5) != 14880 {
+		t.Fatalf("the corrected footprint needs %v at the highest reading, not 14880", n)
+	}
+	lo, _, _ := fp.Need(fit.Shape{Slots: 1, CtxPerSlot: 98304, KVType: "q8_0"})
+	hi, _, _ := adj.Need(fit.Shape{Slots: 1, CtxPerSlot: 98304, KVType: "q8_0"})
+	if hi <= lo {
+		t.Fatalf("beyond the readings the corrected need %v is no higher than the seed's %v", hi, lo)
+	}
+	// a gentler measured slope changes nothing, and one reading alone says nothing of a slope
+	flat := []fit.Reading{rs[0], {Slots: 1, CtxPerSlot: 81920, KVType: "q8_0", VRAMMiB: 14500}}
+	if _, ok := slopeFromReadings(fp, flat, w); ok {
+		t.Fatal("a slope below the seed's was applied")
+	}
+	if _, ok := slopeFromReadings(fp, rs[:1], w); ok {
+		t.Fatal("one reading was taken for a slope")
+	}
+}

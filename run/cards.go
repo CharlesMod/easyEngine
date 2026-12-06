@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 
 	"github.com/CharlesMod/easyEngine/core/fit"
 	"github.com/CharlesMod/easyEngine/plan"
@@ -136,9 +137,12 @@ type CardFit struct {
 	Shape *fit.CardsShape `json:"shape,omitempty"`
 	// Basis is "measured" where a mind of this file was laid on a card of this kind and its card
 	// memory read (single cards only), else "predicted".
-	Basis   fit.Basis `json:"basis,omitempty"`
-	NeedMiB int       `json:"need_mib,omitempty"` // with a "no": the card memory it would take
-	FreeMiB int       `json:"free_mib"`           // the card memory free for it on these cards
+	Basis fit.Basis `json:"basis,omitempty"`
+	// Source says where each figure of the verdict came from: the footprint's fixed part and its
+	// per-token slope (book reading or seed), and the card's total, others, host reserve and margin.
+	Source  string `json:"source,omitempty"`
+	NeedMiB int    `json:"need_mib,omitempty"` // with a "no": the card memory it would take
+	FreeMiB int    `json:"free_mib"`           // the card memory free for it on these cards
 }
 
 // FitAnswer is the answer to a FitAsk.
@@ -282,8 +286,17 @@ func (s *Supervisor) fitOn(fp fit.Footprint, w fit.Wants, set []int, room func(i
 		key = s.mindKey(path, rooms[0].GPUName)
 		s.mu.Lock()
 		fp = s.st.Book.Footprint(key, fp)
+		entry := s.st.Book.Entries[key]
 		s.mu.Unlock()
+		cf.Source = "fixed " + string(fp.Basis)
+		if adj, ok := slopeFromReadings(fp, entry.Readings, w); ok {
+			fp = adj
+			cf.Source += ", slope measured"
+		} else {
+			cf.Source += ", slope seed"
+		}
 	}
+	cf.Source = strings.TrimPrefix(cf.Source+fmt.Sprintf("; card %d MiB, others %d, host reserve %d, margin %d", rooms[0].VRAMTotal, rooms[0].Others, rooms[0].GameReserve, marginOf(rooms[0])), "; ")
 	cs, err := fit.ChooseCards(fp, rooms, set, w)
 	if err == nil && key != "" {
 		s.mu.Lock()

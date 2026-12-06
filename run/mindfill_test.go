@@ -3,6 +3,8 @@ package run_test
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -217,5 +219,49 @@ func TestMindsReportCtx(t *testing.T) {
 	b, _ := json.Marshal(s.Minds())
 	if !strings.Contains(string(b), `"ctx_per_slot"`) || !strings.Contains(string(b), `"ctx_max":8000000`) {
 		t.Fatalf("minds do not report ctx: %s", b)
+	}
+}
+
+// A ranged mind that sleeps is laid again at each waking, and each waking picks from the room as
+// it is then: smaller beside another mind, larger once that one is gone.
+func TestWakingRepicksFromTheRoom(t *testing.T) {
+	e, s := turnsEnvPer(t, "", "0.00119")
+	a := rangedAsk(e, "r", fakeMax, 8192)
+	s.Register(a)
+	wake := func() int {
+		t.Helper()
+		m, err := s.StartMind(context.Background(), run.MindAsk{Name: "r"}) // as a call at its door wakes it
+		if err != nil || m.Phase != "ready" {
+			t.Fatalf("%v %+v", err, m)
+		}
+		got := mindCtx(s, "r")
+		s.StopMind("r")
+		return got
+	}
+	alone := wake()
+	x := mindAsk(e, "x", false)
+	x.Ctx = 400000 // x holds 213 MiB and 0.00119 a token of the room
+	if _, err := s.StartMind(context.Background(), x); err != nil {
+		t.Fatal(err)
+	}
+	beside := wake()
+	if beside >= alone {
+		t.Fatalf("beside x the mind woke at %d, alone at %d", beside, alone)
+	}
+	s.StopMind("x")
+	// the book has learned a reading or two since, so it need not be the very same figure
+	if again := wake(); again <= beside {
+		t.Fatalf("with x gone it woke at %d, no larger than %d beside it (alone before: %d)", again, beside, alone)
+	}
+}
+
+func TestPickIsLogged(t *testing.T) {
+	e, s := turnsEnvPer(t, "", "0.00119")
+	if _, err := s.StartMind(context.Background(), rangedAsk(e, "r", fakeMax, 8192)); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(filepath.Join(e.Data, "logs", "engine.log"))
+	if !strings.Contains(string(b), "mind r: ctx ") || !strings.Contains(string(b), "picked in [8192,") || !strings.Contains(string(b), "others") {
+		t.Fatalf("the pick is not in the log:\n%s", b)
 	}
 }

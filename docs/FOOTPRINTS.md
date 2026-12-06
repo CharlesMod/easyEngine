@@ -137,6 +137,46 @@ The chunk-views crash, before and after (Gemma 4 26B UD-Q4_K_XL, `-c 262144 -np 
 prompt-cache save (`ggml-backend.cpp:697: GGML_ASSERT(tensors[i]->data != NULL && "tensor not
 allocated")` under `llama_io_write_host`); easy2 serves all three rounds.
 
+## Pascal: easy2 against easy3 (2026-12-05)
+
+`b12651-easy3` (fork branch `easy3-pascal`, patch set 4649c201) adds two P40 kernels found by profiling:
+
+- **IQ mat-vec** (`pascal-iq-mmvq.patch`). Qwen3.8-27B UD-Q3_K_XL decodes at 69.7 ms a token on a P40,
+  61.5 ms of it in `mul_mat_vec_q`; its IQ3_S/IQ3_XXS/IQ2_S tensors ran at ~145 GB/s of the card's
+  291 (IQ4_XS, Q4_K, Q5_K at 240-260), held back by grid-table lookups from global memory. On Pascal
+  the grid now sits in shared memory, two rows a block. Matrix-vector, 4096x14336, us:
+  iq3_s 169 -> 105, iq3_xxs 147 -> 93, iq2_s 129 -> 91, iq2_xs 123 -> 79, iq2_xxs 116 -> 71,
+  iq1_s 93 -> 65, iq1_m 103 -> 83. The recurrent (gated delta net) layers cost 1.4 ms a token, at
+  bandwidth: not the bottleneck.
+- **GEMM flash attention** (`pascal-fattn-gemm.patch`). bees' prefill at 16k of depth spent 41 % in the
+  tile kernel at head size 512, where its fp32 Q tile fits 16 columns a block and K/V are re-read for
+  every 16 tokens (~2.4 TFLOPS of 8.65). Cards without fast fp16 or tensor cores now compute a prompt
+  batch's attention at head size 512 as cuBLAS products (S = K^T Q, masked softmax, O = V P) in token
+  chunks of at most 128 MiB scratch; past ~87k of context the tile kernel keeps the work.
+  `GGML_CUDA_FATTN_GEMM=0` turns it off. FA op alone (2 K/V heads x GQA 8, q8_0, 512 tokens), ms:
+  kv 4k 30.6 -> 10.2, 16k 115.9 -> 41.8, 32k 229.8 -> 97.5. The P100 (fast fp16) keeps its own fp16
+  tile path; the IQ mat-vec change applies to it too.
+
+Same setup as above (P40, node-pinned, `-t 14`, q8_0 K/V, fa on), tokens/s:
+
+| model | test | easy2 | easy3 | change |
+|---|---|---|---|---|
+| bees (Q5_0 MoE) | pp512 | 1281.9 | 1329.0 | +3.7 % |
+| | pp512 @ d4096 | 805.5 | 1022.9 | **+27 %** |
+| | pp512 @ d16384 | 479.7 | 734.1 | **+53 %** |
+| | pp512 @ d32768 | 315.5 | 511.5 | **+62 %** |
+| | tg128 @ d0 / d4096 / d16384 / d32768 | 56.4 / 51.4 / 44.6 / 38.5 | 56.5 / 51.4 / 45.0 / 38.6 | 0 |
+| Qwen3.8-27B UD-Q3_K_XL | tg128 | 14.33 | 16.16 | **+12.8 %** |
+| | pp512 | 306.9 | 307.1 | 0 |
+
+Exactness: `test-backend-ops` MUL_MAT 595/595 and MUL_MAT_ID 158/158 (IQ types, q3_K) and
+FLASH_ATTN_EXT at head sizes 256/512, 219/219, against the CPU. Qwen 27B KLD against easy2: mean
+~0, max 5.6e-5, PPL ratio 1.0019 +- 0.0013. The GEMM attention rounds Q to f16 where the tile kernel
+keeps it f32; against a no-flash-attention f16 reference (wikitext, Gemma 4 E2B, 4x2048) the tile
+kernel's KLD is 0.00524 and the GEMM path's 0.00505: as close or closer. (bees on raw wikitext is
+not a usable yardstick: PPL ~66k, and the tile kernel alone is 0.58 KLD from the reference.) Each FA
+output of bees checked against the tile kernel in place: max abs difference 1.5e-3 on values up to 6.
+
 ## Measured but not shipped
 
 Ling 3.0-tiny (Q4_K_M, bailingmoe3: MLA plus linear attention, 4.76 GB, MoE with 23 expert layers) was

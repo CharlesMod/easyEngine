@@ -419,6 +419,25 @@ func validRepo(r string) error {
 	return nil
 }
 
+// withPinned adds a pinned tag's release to rs when the newest-releases page no longer lists it
+// (an older pin, such as the stock build under a patched tag, scrolls out of that page).
+func (c *client) withPinned(repo string, rs []ghRelease, pin string) ([]ghRelease, error) {
+	if pin == "" || c.http == nil { // no pin, or an offline client
+		return rs, nil
+	}
+	for _, r := range rs {
+		if r.TagName == pin {
+			return rs, nil
+		}
+	}
+	var r ghRelease
+	if err := c.getJSON(c.apiBase()+"/repos/"+repo+"/releases/tags/"+pin, &r); err != nil {
+		c.log("pinned release %s of %s: %v", pin, repo, err)
+		return rs, nil // selectRelease names the missing pin
+	}
+	return append(rs, r), nil
+}
+
 // releasesURL is the API call that lists a repo's newest releases.
 func releasesURL(api, repo string) string {
 	return api + "/repos/" + repo + "/releases?per_page=100"
@@ -861,6 +880,10 @@ func run(c *client, repo, stockRepo, out, pin, stockTag, uvTag string, minAge ti
 	if err := c.getJSON(releasesURL(c.apiBase(), repo), &rs); err != nil {
 		return err
 	}
+	rs, err := c.withPinned(repo, rs, pin)
+	if err != nil {
+		return err
+	}
 	rel, why, err := selectRelease(rs, time.Now(), minAge, pin)
 	if err != nil {
 		return err
@@ -934,6 +957,9 @@ func (c *client) llamaRungs(repo, stockRepo, stockTag string, rel ghRelease, pat
 		if err := c.getJSON(releasesURL(c.apiBase(), stockRepo), &srs); err != nil {
 			return nil, err
 		}
+	}
+	if srs, err = c.withPinned(stockRepo, srs, stockTag); err != nil {
+		return nil, err
 	}
 	srel, _, err := selectRelease(srs, time.Now(), minAge, stockTag)
 	if err != nil {

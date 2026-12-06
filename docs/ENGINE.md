@@ -273,7 +273,11 @@ the line `easy: slot N released, idle`, a Gemma 4 tool-args grammar fix, a view 
 new buffer (without it the 256 MiB chunks left trailing KV views unallocated and the prompt-cache
 save asserted with 2+ slots and a K/V tensor over 256 MiB), and the K-quant MMQ scale multiply in
 fp32 on sm_61; patch set 3b6523d3), not stock llama-server. b12651-easy1 (patch set e69b6a67) is
-the same less the last two patches and the Pascal archs below.
+the same less the last two patches and the Pascal archs below. `b12651-easy3` (patch set 4649c201, fork
+branch `easy3-pascal`) adds two P40 kernels, IQ mat-vec grids in shared memory and flash
+attention at head size 512 as cuBLAS products for prompt batches (bees prefill +27-62 % at 4k-32k
+of depth, Qwen 27B Q3_K_XL decode +13 %; FOOTPRINTS.md); the catalog stays on easy2 until easy3's
+release assets are built and the keeper moves it (`-llama-tag b12651-easy3`).
 
 - **Pascal (Tesla P40, P100).** The Linux CUDA 12.8 build carries upstream's default CUDA 12 arch
   set (PTX 50, 61, 70, 75, 80, 90; SASS 86, 89, 120a) plus native SASS for **sm_60 and sm_61**

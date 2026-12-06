@@ -2,7 +2,7 @@
   "version": 10,
   "llama": [
     {
-      "tag": "b12651-easy1",
+      "tag": "b12651-easy2",
       "repo": "CharlesMod/llama.cpp",
       "patched": true,
       "assets": [
@@ -11,10 +11,10 @@
           "os": "linux",
           "arch": "amd64",
           "accel": "cuda",
-          "url": "https://github.com/CharlesMod/llama.cpp/releases/download/b12651-easy1/llama-b12651-easy1-bin-ubuntu-cuda-12.8-x64.tar.gz",
-          "sha256": "eab2e3aca4d4d6a620b3bad134087eb91526738540a5bee2ae5e5727970350c2",
-          "size": 220199882,
-          "unpacked_size": 281919488,
+          "url": "https://github.com/CharlesMod/llama.cpp/releases/download/b12651-easy2/llama-b12651-easy2-bin-ubuntu-cuda-12.8-x64.tar.gz",
+          "sha256": "60407a288643752ec22e98d267332677d1011b68dff6cb0dc5a9c64c843b1579",
+          "size": 244142137,
+          "unpacked_size": 306401280,
           "extra": [
             "cudart-linux-x64"
           ]
@@ -24,9 +24,9 @@
           "os": "linux",
           "arch": "amd64",
           "accel": "cudart",
-          "url": "https://github.com/CharlesMod/llama.cpp/releases/download/b12651-easy1/cudart-llama-b12651-easy1-bin-ubuntu-cuda-12.8-x64.tar.gz",
-          "sha256": "2410b0ad9381af601e7d8613846250f6a150c09ceccbe53db7324d1d21c9c6a7",
-          "size": 594378924,
+          "url": "https://github.com/CharlesMod/llama.cpp/releases/download/b12651-easy2/cudart-llama-b12651-easy2-bin-ubuntu-cuda-12.8-x64.tar.gz",
+          "sha256": "316eaeb2ec0f04053047a3ba53548c4879efa80b4aba049b757dafbcb30f059c",
+          "size": 594379793,
           "unpacked_size": 868909056
         },
         {
@@ -34,30 +34,30 @@
           "os": "linux",
           "arch": "amd64",
           "accel": "vulkan",
-          "url": "https://github.com/CharlesMod/llama.cpp/releases/download/b12651-easy1/llama-b12651-easy1-bin-ubuntu-vulkan-x64.tar.gz",
-          "sha256": "21379b4ebb28f9bd7c6fa0f487f20d228d050bd446c59be1050c06a9d3c3ee83",
-          "size": 36980409,
-          "unpacked_size": 103940096
+          "url": "https://github.com/CharlesMod/llama.cpp/releases/download/b12651-easy2/llama-b12651-easy2-bin-ubuntu-vulkan-x64.tar.gz",
+          "sha256": "bfc9feda15eb14f7a3ca904a7f35d52ea1ee5486b067a443fd522690ba41ba95",
+          "size": 37018261,
+          "unpacked_size": 104079360
         },
         {
           "id": "cpu-linux-x64",
           "os": "linux",
           "arch": "amd64",
           "accel": "cpu",
-          "url": "https://github.com/CharlesMod/llama.cpp/releases/download/b12651-easy1/llama-b12651-easy1-bin-ubuntu-x64.tar.gz",
-          "sha256": "4de10a5cdcf48549ebd0abed5b83ff299e78d0f2dc7b412be4a12c985e85e7e5",
-          "size": 23293973,
-          "unpacked_size": 59949056
+          "url": "https://github.com/CharlesMod/llama.cpp/releases/download/b12651-easy2/llama-b12651-easy2-bin-ubuntu-x64.tar.gz",
+          "sha256": "7a9c7da941ce30da250cfb3878ed22a1818a48ef67b5ad27dd1d4524cf6e536a",
+          "size": 23339398,
+          "unpacked_size": 60088320
         },
         {
           "id": "cuda-win-x64",
           "os": "windows",
           "arch": "amd64",
           "accel": "cuda",
-          "url": "https://github.com/CharlesMod/llama.cpp/releases/download/b12651-easy1/llama-b12651-easy1-bin-win-cuda-12.4-x64.zip",
-          "sha256": "28982cb0f501d3ef58ae73f670eb4135158f38ee40ab07cce3a73bbb4e49d97c",
-          "size": 358035966,
-          "unpacked_size": 833683456,
+          "url": "https://github.com/CharlesMod/llama.cpp/releases/download/b12651-easy2/llama-b12651-easy2-bin-win-cuda-12.4-x64.zip",
+          "sha256": "99e883f15160ef0b7c49eacadd33856e4cc78fc93750f6568f4e7d515dbdeef9",
+          "size": 358106678,
+          "unpacked_size": 834019328,
           "extra": [
             "cudart-win-x64"
           ]
@@ -67,7 +67,7 @@
           "os": "windows",
           "arch": "amd64",
           "accel": "cudart",
-          "url": "https://github.com/CharlesMod/llama.cpp/releases/download/b12651-easy1/cudart-llama-bin-win-cuda-12.4-x64.zip",
+          "url": "https://github.com/CharlesMod/llama.cpp/releases/download/b12651-easy2/cudart-llama-bin-win-cuda-12.4-x64.zip",
           "sha256": "8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6",
           "size": 391443627,
           "unpacked_size": 574152704
@@ -77,10 +77,10 @@
           "os": "windows",
           "arch": "amd64",
           "accel": "cuda",
-          "url": "https://github.com/CharlesMod/llama.cpp/releases/download/b12651-easy1/llama-b12651-easy1-bin-win-cuda-13.5-x64.zip",
-          "sha256": "21a5b7eff80d5bc9f01aed14eb135b85fb87f5fedf655ff5ed8700d948e15004",
-          "size": 225712470,
-          "unpacked_size": 282230784,
+          "url": "https://github.com/CharlesMod/llama.cpp/releases/download/b12651-easy2/llama-b12651-easy2-bin-win-cuda-13.5-x64.zip",
+          "sha256": "118871d90c0b762353bfa968249c5c182c09a4424af490134200acf218f86962",
+          "size": 225792435,
+          "unpacked_size": 282562560,
           "extra": [
             "cudart13-win-x64"
           ]
@@ -90,7 +90,7 @@
           "os": "windows",
           "arch": "amd64",
           "accel": "cudart",
-          "url": "https://github.com/CharlesMod/llama.cpp/releases/download/b12651-easy1/cudart-llama-bin-win-cuda-13.5-x64.zip",
+          "url": "https://github.com/CharlesMod/llama.cpp/releases/download/b12651-easy2/cudart-llama-bin-win-cuda-13.5-x64.zip",
           "sha256": "c2bf4cc202bfbaaa7a0b75f5082457c3811326947bb216059b72839d844e9cba",
           "size": 426314199,
           "unpacked_size": 554876928
@@ -100,39 +100,39 @@
           "os": "windows",
           "arch": "amd64",
           "accel": "vulkan",
-          "url": "https://github.com/CharlesMod/llama.cpp/releases/download/b12651-easy1/llama-b12651-easy1-bin-win-vulkan-x64.zip",
-          "sha256": "a7981daa8f3a45f8396e86cdf8ba629cef440f98d806cc56fdbb7c365e6c4f0a",
-          "size": 38938474,
-          "unpacked_size": 110895104
+          "url": "https://github.com/CharlesMod/llama.cpp/releases/download/b12651-easy2/llama-b12651-easy2-bin-win-vulkan-x64.zip",
+          "sha256": "a5f666b72eb23427aede58ed1046592bc0d834f1024b29bdfce6d15a371e9efb",
+          "size": 39011059,
+          "unpacked_size": 111222784
         },
         {
           "id": "cpu-win-x64",
           "os": "windows",
           "arch": "amd64",
           "accel": "cpu",
-          "url": "https://github.com/CharlesMod/llama.cpp/releases/download/b12651-easy1/llama-b12651-easy1-bin-win-cpu-x64.zip",
-          "sha256": "fcd457d9627174f8eb67d2d541243a69e80efd2cf5a57453084667d5ad2e529c",
-          "size": 25097655,
-          "unpacked_size": 66027520
+          "url": "https://github.com/CharlesMod/llama.cpp/releases/download/b12651-easy2/llama-b12651-easy2-bin-win-cpu-x64.zip",
+          "sha256": "756a88eecfde764fefe035912b8f0c00923d6e213f4d7e08ab26fe4ae18bf6bb",
+          "size": 25169095,
+          "unpacked_size": 66355200
         },
         {
           "id": "metal-mac-arm64",
           "os": "darwin",
           "arch": "arm64",
           "accel": "metal",
-          "url": "https://github.com/CharlesMod/llama.cpp/releases/download/b12651-easy1/llama-b12651-easy1-bin-macos-arm64.tar.gz",
-          "sha256": "6cf5f3e0378b33fee20e12eb1554afd82df13a7bcf0ac779503277d188efb83a",
-          "size": 16646296,
-          "unpacked_size": 42975232
+          "url": "https://github.com/CharlesMod/llama.cpp/releases/download/b12651-easy2/llama-b12651-easy2-bin-macos-arm64.tar.gz",
+          "sha256": "4bd2907531b01759b745e1e9cfab1ae740c44a3f6bb11e9c569310a35681518d",
+          "size": 16660174,
+          "unpacked_size": 43073536
         },
         {
           "id": "cpu-mac-x64",
           "os": "darwin",
           "arch": "amd64",
           "accel": "cpu",
-          "url": "https://github.com/CharlesMod/llama.cpp/releases/download/b12651-easy1/llama-b12651-easy1-bin-macos-x64.tar.gz",
-          "sha256": "d48de8128ae1c35b49e52bf5a2b9858a6f5ea0afe285b2d77a1931c9a5cd31b0",
-          "size": 12436865,
+          "url": "https://github.com/CharlesMod/llama.cpp/releases/download/b12651-easy2/llama-b12651-easy2-bin-macos-x64.tar.gz",
+          "sha256": "d5f1e68aec3ec21eff5572af8755f70d853cde9dc31c2efbad8e430de7676157",
+          "size": 12436754,
           "unpacked_size": 30466048
         }
       ]
@@ -212,55 +212,55 @@
       "id": "uv-linux-amd64",
       "os": "linux",
       "arch": "amd64",
-      "url": "https://github.com/astral-sh/uv/releases/download/0.13.10/uv-x86_64-unknown-linux-gnu.tar.gz",
-      "sha256": "bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c",
-      "size": 17113138,
-      "unpacked_size": 38879232
+      "url": "https://github.com/astral-sh/uv/releases/download/0.13.13/uv-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "f5721ccf97321af0b405ca7d615a830a332848e3dfb293bcd93e95c829ab37a9",
+      "size": 17316400,
+      "unpacked_size": 39321600
     },
     {
       "id": "uv-linux-arm64",
       "os": "linux",
       "arch": "arm64",
-      "url": "https://github.com/astral-sh/uv/releases/download/0.13.10/uv-aarch64-unknown-linux-gnu.tar.gz",
-      "sha256": "14590f644805a6234ffe071154340669e38137f38e60aa9629690119704107d2",
-      "size": 16275135,
+      "url": "https://github.com/astral-sh/uv/releases/download/0.13.13/uv-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "0fde2c32458c8679c6abfd391a99a3c313527d777859ac2331aa9882bff0aa9e",
+      "size": 16264870,
       "unpacked_size": 33021952
     },
     {
       "id": "uv-windows-amd64",
       "os": "windows",
       "arch": "amd64",
-      "url": "https://github.com/astral-sh/uv/releases/download/0.13.10/uv-x86_64-pc-windows-msvc.zip",
-      "sha256": "297b3881fe1adfb922becc2c1613202abb41dc83ea5ff43d472aa087ca1f8683",
-      "size": 15641577,
-      "unpacked_size": 33456128
+      "url": "https://github.com/astral-sh/uv/releases/download/0.13.13/uv-x86_64-pc-windows-msvc.zip",
+      "sha256": "b656d0fee47bfac6d2656743c74131b248aaadcfa7359fa0b0c05b07d8ed576a",
+      "size": 15732878,
+      "unpacked_size": 33656832
     },
     {
       "id": "uv-windows-arm64",
       "os": "windows",
       "arch": "arm64",
-      "url": "https://github.com/astral-sh/uv/releases/download/0.13.10/uv-aarch64-pc-windows-msvc.zip",
-      "sha256": "f223bcd3fa010174ffeeb885cc1d5334bb81388640c65baa5b8b42b47017337e",
-      "size": 15841571,
-      "unpacked_size": 32108544
+      "url": "https://github.com/astral-sh/uv/releases/download/0.13.13/uv-aarch64-pc-windows-msvc.zip",
+      "sha256": "c01879cbb34ff21add63abe9a3ff44ce164eebf630b559b9a0fc3776604a86b9",
+      "size": 15906291,
+      "unpacked_size": 32276480
     },
     {
       "id": "uv-darwin-arm64",
       "os": "darwin",
       "arch": "arm64",
-      "url": "https://github.com/astral-sh/uv/releases/download/0.13.10/uv-aarch64-apple-darwin.tar.gz",
-      "sha256": "e419bf07533bdbf48795fc793601c834dd79db57a8c49ce8e25cfe3a8639958d",
-      "size": 14700626,
-      "unpacked_size": 28950528
+      "url": "https://github.com/astral-sh/uv/releases/download/0.13.13/uv-aarch64-apple-darwin.tar.gz",
+      "sha256": "9e859ab62a9ad9a37ad8f33bb6982fd1529f1d6cd166355b77eb30fec703a5e5",
+      "size": 14775736,
+      "unpacked_size": 29097984
     },
     {
       "id": "uv-darwin-amd64",
       "os": "darwin",
       "arch": "amd64",
-      "url": "https://github.com/astral-sh/uv/releases/download/0.13.10/uv-x86_64-apple-darwin.tar.gz",
-      "sha256": "153e03197588204c04fc4c81cc4bafbfa4280222a385e4ee36a87aeec0ae63b4",
-      "size": 17489953,
-      "unpacked_size": 39612416
+      "url": "https://github.com/astral-sh/uv/releases/download/0.13.13/uv-x86_64-apple-darwin.tar.gz",
+      "sha256": "3d03adbdd9f943190a6cc21042396d084f5389a2f2fdeea947616ed8f39d90f5",
+      "size": 17690728,
+      "unpacked_size": 40083456
     }
   ],
   "models": [

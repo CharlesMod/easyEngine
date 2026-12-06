@@ -128,8 +128,7 @@ CUDA 12.9 local build with the release workflow's options; tokens/s:
 On a P40 native SASS and the driver's JIT of sm_61 PTX run the same code: bees (Q5_0/Q5_1/Q8_0, no
 K-quants) does not move, as expected; the fp32 scale patch gives +2-2.6 % prompt speed on a dense
 K-quant model and nothing on Q3_K (not patched) or decode. The gain of easy2 on the P40 is the first
-load (no JIT) and the crash fix; on the P100 it is the fp16 paths (not measured yet: Epona's card was
-busy; `~/p40-bench/easy2/bench-p100.sh` on Poe runs the same comparison there). Raw output:
+load (no JIT) and the crash fix; on the P100 see the table below. Raw output:
 `~/p40-bench/easy2/results/poe-p40/`.
 
 The chunk-views crash, before and after (Gemma 4 26B UD-Q4_K_XL, `-c 262144 -np 2 --no-kv-unified
@@ -176,6 +175,24 @@ keeps it f32; against a no-flash-attention f16 reference (wikitext, Gemma 4 E2B,
 kernel's KLD is 0.00524 and the GEMM path's 0.00505: as close or closer. (bees on raw wikitext is
 not a usable yardstick: PPL ~66k, and the tile kernel alone is 0.58 KLD from the reference.) Each FA
 output of bees checked against the tile kernel in place: max abs difference 1.5e-3 on values up to 6.
+
+## Pascal on the P100 (Epona, 2026-12-06)
+
+Tesla P100-PCIE-16GB, same flags (`-fa 1 -ctk q8_0 -ctv q8_0 -t 14`, pinned to the card's node),
+easy1 (JIT from sm_50 PTX), easy2 (native sm_60), easy3 (dev build of `easy3-pascal`), tokens/s;
+`~/p40-bench/easy2/bench-p100.sh` reruns it:
+
+| model | test | easy1 | easy2 | easy3 |
+|---|---|---|---|---|
+| gemma-4-E2B-it Q4_K_M | pp512 | 5034 | 5293 (+5.1 %) | 5363 (+6.5 %) |
+| | pp2048 | 4981 | 5125 (+2.9 %) | 5282 (+6.0 %) |
+| | tg128 | 91.6 | 88.5 (-3.4 %) | 88.5 (-3.4 %) |
+| Qwen3.8-27B UD-Q3_K_XL | pp512 | 141.3 | 142.2 | 142.7 |
+| | tg128 | 12.69 | 12.76 | **14.66 (+15.5 %)** |
+
+The P100 gains less from native sm_60 than expected (prompt +3-5 %; E2B decode 3 % slower, not
+investigated); the IQ mat-vec change carries over to it (+15 % Qwen 27B decode). The GEMM flash
+attention does not run on it (it has fast fp16 and keeps the fp16 tile path).
 
 ## Measured but not shipped
 

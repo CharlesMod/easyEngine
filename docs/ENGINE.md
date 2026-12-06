@@ -2430,6 +2430,21 @@ says the shape (and slots busy, calls in the air, calls held) or re-forms it.
   76-103 ms from the laid-back cache. A stand-in holding 3 GiB of random bytes (zero pages are
   compressed to nothing): gave way at 33% free (was 51%), stayed away while it held, back 10 s
   after.
+- **An alias listener** (`--alias HOST:PORT=MIND`, repeatable; api/alias.go). A second address of
+  the same engine process on which the model routes mean one mind, so a client written for one
+  engine on one address (a game mod on the old `:47480`) keeps its address, its token and its
+  pairing. The gate is the main listener's: the same token store (master and paired tokens),
+  the same pairing routes, the same scope (api/scope.go), judged on the path as it was sent.
+  Only after it, `POST /v1/chat/completions`, `/chat/completions`, `/v1/completions`,
+  `/completions`, `/completion`, `/tokenize`, `/detokenize`, `/apply-template` and
+  `GET /v1/models`, `/models`, `/health`, `/v1/health` are served as `/minds/MIND/<same path>`
+  for every caller the gate let in, a paired token included: the door, a sleeping mind's waking
+  and `X-Easy-Priority` are the mind's own, and `body.model` is not read (the alias always means
+  MIND). A paired token never gets more than today's allow list: `/minds/*`, other minds and
+  `/engine/v1/minds` stay 403 on the alias. The `/engine/v1` routes (hello, pair, status, look,
+  attach, health) are the main listener's handler and answer for the engine, not the mind. The
+  bind host follows `--host` (beyond loopback the token is asked unless `--open`). A port that is
+  taken is logged and the alias left out; the main listener is never stopped for it.
 
 ## 8. Game profile
 

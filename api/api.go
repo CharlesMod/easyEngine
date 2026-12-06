@@ -101,8 +101,11 @@ func Listen(host string, base int) (net.Listener, int, error) {
 func (a *API) SetStopping() { a.stopping.Store(true) }
 
 // Handler is the whole HTTP surface; every path goes through the gate (gate.go).
-func (a *API) Handler() http.Handler {
-	return a.gate(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+func (a *API) Handler() http.Handler { return a.gate(a.mux()) }
+
+// mux is the routes behind the gate.
+func (a *API) mux() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.HasPrefix(r.URL.Path, "/engine/"):
 			a.engine(w, r)
@@ -120,7 +123,7 @@ func (a *API) Handler() http.Handler {
 		default:
 			a.proxy(w, r)
 		}
-	}))
+	})
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

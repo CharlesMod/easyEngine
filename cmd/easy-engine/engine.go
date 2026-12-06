@@ -83,6 +83,8 @@ func runEngine(args []string, kind launch, implicit bool) int {
 	port := fs.Int("port", ifApp(appMode, conf.Listen.Port, 0), "control API port (default 47480)")
 	host := fs.String("host", ifApp(appMode, conf.Listen.Host, "127.0.0.1"), "listen address (beyond loopback every request needs the bearer token: easy-engine token)")
 	open := fs.Bool("open", ifApp(appMode, conf.Listen.Open, false), "with a non-loopback --host: no token at all (anyone who can reach the port can use the engine)")
+	var aliases aliasList
+	fs.Var(&aliases, "alias", "HOST:PORT=MIND (repeatable): one more listener whose model routes are answered by that mind, with this engine's tokens and pairing (docs/ENGINE.md section 7m)")
 	linger := fs.Duration("linger", 0, "keep running this long after the last parent exits")
 	var parents pidList
 	fs.Var(&parents, "parent-pid", "game pid to watch (repeatable)")
@@ -149,6 +151,7 @@ func runEngine(args []string, kind launch, implicit bool) int {
 	o := app.Options{
 		Minds:       minds,
 		MindsFile:   *mindsFile,
+		Aliases:     aliases.list,
 		MissFloor:   *missFloor,
 		MissFresh:   *missFresh,
 		Yield:       yc,

@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"time"
 
 	"github.com/CharlesMod/easyEngine/api"
@@ -40,6 +41,9 @@ type Options struct {
 	// Open is serve --open: a non-loopback Host with no token. Without it a non-loopback
 	// listener requires the bearer token in <data dir>/tokens.json.
 	Open bool
+	// Aliases are serve --alias HOST:PORT=MIND: more listeners of this engine, each with the model
+	// routes bound to one mind (api/alias.go). A listener that cannot bind is logged and left out.
+	Aliases []Alias
 	// Vision is serve --vision: the model's vision projector is wanted for this run.
 	Vision      bool
 	Port        int // default 47480
@@ -74,6 +78,13 @@ type Options struct {
 	// Discovery is passed to the mDNS responder (tests give it an in-memory transport). The
 	// responder runs only on a listener that is not loopback (Discoverable) with discovery on.
 	Discovery discover.Options
+}
+
+// Alias is one --alias: the address (Host, Port) on which the model routes mean mind Mind.
+type Alias struct {
+	Host string
+	Port int
+	Mind string
 }
 
 // Result of Serve.
@@ -474,6 +485,9 @@ func Serve(ctx context.Context, o Options) (Result, error) {
 	}
 	srv := &http.Server{Handler: a.Handler(), ReadHeaderTimeout: 10 * time.Second} // network timeout
 	go srv.Serve(ln)
+	for _, al := range o.Aliases {
+		aliasListen(al, a, tk, dir, o.Open)
+	}
 	an.apply(sup.Discovery(), info())
 	defer an.close()
 	sup.Run()
@@ -613,4 +627,36 @@ func removeCorruptLock(path string, raw []byte) bool {
 		return false
 	}
 	return os.Remove(path) == nil
+}
+
+// aliasListen starts one alias listener (api/alias.go): the same API and token store as the main
+// listener, its own bind host (the same rules as --host: beyond loopback a token is asked unless
+// --open). It never stops the main listener: a port that is taken is logged and left out.
+func aliasListen(al Alias, a *api.API, tk *tokens.Store, dir string, open bool) {
+	lc := net.ListenConfig{KeepAliveConfig: api.ListenKeepAlive}
+	l, err := lc.Listen(context.Background(), "tcp", net.JoinHostPort(al.Host, strconv.Itoa(al.Port)))
+	if err != nil {
+		log.Printf("easy-engine: alias %s:%d=%s not listening: %v", al.Host, al.Port, al.Mind, err)
+		return
+	}
+	var ck api.Checker
+	switch {
+	case IsLoopbackHost(al.Host):
+		ck = tokens.Open(dir) // a forwarded request needs a token, as on the main listener
+	case open:
+		log.Printf("easy-engine: WARNING: alias %s:%d with no token (--open)", al.Host, al.Port)
+	default:
+		if tk == nil {
+			tk = tokens.Open(dir)
+		}
+		if _, err := tk.Master(); err != nil {
+			l.Close()
+			log.Printf("easy-engine: alias %s:%d=%s not listening: token file: %v", al.Host, al.Port, al.Mind, err)
+			return
+		}
+		ck = tk
+	}
+	log.Printf("easy-engine: alias %s:%d answers by mind %s", al.Host, al.Port, al.Mind)
+	srv := &http.Server{Handler: a.AliasHandler(al.Mind, !IsLoopbackHost(al.Host), ck, open), ReadHeaderTimeout: 10 * time.Second} // network timeout
+	go srv.Serve(l)
 }

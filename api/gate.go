@@ -95,8 +95,20 @@ func bearerOf(r *http.Request) string {
 // is 401. A reverse proxy in front of the engine must pass a token. The accepted client id goes on
 // the request context.
 func (a *API) gate(next http.Handler) http.Handler {
+	return a.gateFor(listenerPolicy{anyHost: a.AnyHost, tokens: a.Tokens, open: a.Open}, next)
+}
+
+// listenerPolicy is what the gate asks of one listener: the main listener's (the API's own
+// fields), or an alias listener's (alias.go), which has its own bind host but the same token store.
+type listenerPolicy struct {
+	anyHost bool
+	tokens  Checker
+	open    bool
+}
+
+func (a *API) gateFor(lp listenerPolicy, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !a.AnyHost && !loopbackHost(r.Host) {
+		if !lp.anyHost && !loopbackHost(r.Host) {
 			fail(w, http.StatusForbidden, "bad host")
 			return
 		}
@@ -115,20 +127,20 @@ func (a *API) gate(next http.Handler) http.Handler {
 		client, used, verdict := ClientLoopback, false, tokenNone
 		fwd := forwarded(r)
 		switch {
-		case !a.AnyHost && !fwd:
-		case !a.AnyHost && a.Tokens == nil && !keyless(r):
+		case !lp.anyHost && !fwd:
+		case !lp.anyHost && lp.tokens == nil && !keyless(r):
 			// forwarded to a loopback listener that has no token store: a token is required and
 			// none can be accepted
 			unauthorized(w, CodeTokenRequired, "bearer token required (easy-engine token prints it)")
 			return
-		case a.Tokens != nil && setupPage(r):
+		case lp.tokens != nil && setupPage(r):
 			// The page itself is a fixed file with nothing secret in it; the browser cannot send
 			// the token with a navigation, and the page's script needs to load to read it from
 			// the address. Every call the page makes goes through the token.
 			client = ClientPage
-		case a.Tokens != nil:
+		case lp.tokens != nil:
 			bearer := bearerOf(r)
-			id, v := a.verify(bearer)
+			id, v := a.verify(lp.tokens, bearer)
 			verdict = v
 			if v != tokenValid && keyless(r) {
 				// hello and the client's side of pairing need no token and never answer 401;
@@ -154,7 +166,7 @@ func (a *API) gate(next http.Handler) http.Handler {
 			}
 			client, used = id, true
 			a.sawClient(id)
-		case a.Open:
+		case lp.open:
 			client = ClientOpen
 			if !peerLocal(r) && (r.URL.Path == "/engine" || strings.HasPrefix(r.URL.Path, "/engine/")) && !pairedMay(ClientOpen, r) {
 				// an --open caller from another machine may do on the control API exactly what a
@@ -204,11 +216,11 @@ type Verifier interface {
 	Verify(bearer string) (clientID string, v tokens.Verdict)
 }
 
-func (a *API) verify(bearer string) (string, tokenVerdict) {
+func (a *API) verify(tk Checker, bearer string) (string, tokenVerdict) {
 	if bearer == "" {
 		return "", tokenNone
 	}
-	if v, ok := a.Tokens.(Verifier); ok {
+	if v, ok := tk.(Verifier); ok {
 		id, verdict := v.Verify(bearer)
 		switch verdict {
 		case tokens.Valid:
@@ -218,7 +230,7 @@ func (a *API) verify(bearer string) (string, tokenVerdict) {
 		}
 		return "", tokenUnknown
 	}
-	if id, ok := a.Tokens.Check(bearer); ok {
+	if id, ok := tk.Check(bearer); ok {
 		return id, tokenValid
 	}
 	return "", tokenUnknown

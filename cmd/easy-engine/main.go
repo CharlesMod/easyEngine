@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -17,9 +18,11 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/CharlesMod/easyEngine/api"
 	"github.com/CharlesMod/easyEngine/app"
 	"github.com/CharlesMod/easyEngine/dirs"
 	"github.com/CharlesMod/easyEngine/event"
@@ -774,4 +777,22 @@ func formatGPU(r gpusense.GPUReport) string {
 		}
 	}
 	return b.String()
+}
+
+// aliasList is the repeated --alias HOST:PORT=MIND.
+type aliasList struct{ list []app.Alias }
+
+func (l *aliasList) String() string { return fmt.Sprint(l.list) }
+func (l *aliasList) Set(v string) error {
+	hp, mind, ok := api.ParseAlias(v)
+	if !ok {
+		return fmt.Errorf("want HOST:PORT=MIND, got %q", v)
+	}
+	h, ps, err := net.SplitHostPort(hp)
+	p, perr := strconv.Atoi(ps)
+	if err != nil || perr != nil || p < 1 || p > 65535 {
+		return fmt.Errorf("want HOST:PORT=MIND, got %q", v)
+	}
+	l.list = append(l.list, app.Alias{Host: h, Port: p, Mind: mind})
+	return nil
 }

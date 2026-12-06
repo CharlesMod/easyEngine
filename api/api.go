@@ -108,6 +108,9 @@ func (a *API) Handler() http.Handler {
 			a.engine(w, r)
 		case strings.HasPrefix(r.URL.Path, "/minds/"):
 			a.mindProxy(w, r)
+		case (r.URL.Path == "/v1/models" || r.URL.Path == "/models") && r.Method == http.MethodGet:
+			a.modelsWithMinds(w, r)
+		case r.Method == http.MethodPost && a.dispatchMind(w, r):
 		case r.URL.Path == "/chat" || strings.HasPrefix(r.URL.Path, "/chat/"):
 			a.chat(w, r)
 		case r.URL.Path == "/" || r.URL.Path == "/index.html":

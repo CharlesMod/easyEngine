@@ -2277,6 +2277,19 @@ machine or with the owner's key (a paired token is refused, `scope.go`) may:
   should come up with its models), one after another; one that cannot be laid is noted in status
   errors and the rest go on.
 
+A client that can point at one base URL only (an agent framework) picks a mind by the OpenAI
+`model` field. A POST to `/v1/chat/completions` or `/v1/completions` (or the unprefixed
+`/chat/completions`, `/completions`) whose body `model` is a mind's name, or the catalogue model of
+exactly one mind, goes to that mind as `/minds/<name>/v1/...`, through the same proxy: a mind named
+but not laid is 404 `mind_unknown`, minds given way 503 `minds_away`, and a sleeping mind wakes as
+it does for `/minds/<name>/`. A name in a body never lays a mind. No `model`, an unknown one, the
+engine's own model, or a catalogue model shared by two minds is the engine's own mind as before.
+`GET /v1/models` (and `/models`) then lists the engine's own entries followed by one entry a mind,
+ready ones first: `{id: <mind name>, object: "model", owned_by: "easy-engine", meta: {phase,
+model, cards}}`; with no minds the reply is the model server's, untouched. Both are for the owner's
+key and this machine's own callers, as `/minds/*` is: a paired token (or an `--open` caller from
+another machine) is served the engine's own mind and sees no mind entries.
+
 A mind keeps its prompt cache across a stop: `DELETE minds/<name>` and the engine's own end save each
 slot (`--slot-save-path` under `contexts/minds/<name>/`, a file named by the model file, the context
 and the slot), and a mind laid again with the same file and context lays it back once ready. A

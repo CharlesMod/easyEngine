@@ -69,6 +69,11 @@ type MindAsk struct {
 	// Shape is "free" when the engine may re-form the mind by itself from the calls waiting
 	// (docs/ENGINE.md section 7o); "" or "fixed" keeps it as asked.
 	Shape string `json:"shape,omitempty"`
+	// Turns, in serve --minds, lets the mind take turns on its cards (docs/ENGINE.md section 7m):
+	// a call to it, asleep or not laid, puts the least recently used other turns-mind on a card it
+	// shares to sleep when the cards lack the room, and it is itself put to sleep so for another's
+	// turn. Off, the mind is never put to sleep for another, and is laid or refused as ever.
+	Turns bool `json:"turns,omitempty"`
 
 	pre *FitAnswer // a re-forming's fit, asked before the stop: not asked again
 }
@@ -176,6 +181,9 @@ type mindReg struct {
 	// shaping holds the door of a mind being re-formed: closed when it is through
 	shaping map[string]chan struct{}
 	held    map[string]int // calls waiting at a held door
+	waiting map[string]int // calls inside MindEnter, by mind
+	lastUse map[string]time.Time
+	turn    turnState      // the gate of the minds that take turns (mindturns.go)
 	file    string         // serve --minds FILE, where a re-formed shape is kept for the next start
 	growth  map[string]int // card memory a mind's calls were seen to add over its reading at ready, by book key
 	notes   map[string]*ShapeNote
@@ -415,6 +423,7 @@ func (s *Supervisor) StartMind(ctx context.Context, a MindAsk) (Mind, error) {
 	if len(a.Cards) == 0 {
 		return Mind{}, &MindError{Status: 400, Code: "bad_request", Msg: "name the cards to lay the mind on (cards)"}
 	}
+	defer s.turnPoke() // a laying or its failing is an event the waiting turns look again on
 	t0, last := time.Now(), time.Now()
 	var load []Took
 	var loadMu sync.Mutex
@@ -454,6 +463,10 @@ func (s *Supervisor) StartMind(ctx context.Context, a MindAsk) (Mind, error) {
 	var err error
 	if a.pre != nil {
 		ans = *a.pre
+	} else if a.Turns {
+		var done func()
+		ans, done, err = s.takeTurn(ctx, a)
+		defer done()
 	} else {
 		ans, err = s.Fit(ctx, a.FitAsk)
 	}
@@ -760,6 +773,7 @@ func (s *Supervisor) StopMind(name string) error {
 		}
 		m.proc.Stop(10 * time.Second) // the lifecycle's own grace before a kill
 	}
+	s.turnPoke()
 	s.endSeats(name)
 	s.sayGone("minds", name)
 	s.sayGone("health", name)

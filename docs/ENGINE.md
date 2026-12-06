@@ -2313,6 +2313,19 @@ X: no free slot"). The same name attaching again from the same caller is the sam
 What a mind does not do yet: yield to a game, or count in the engine's own plan beyond the memory it holds (the engine's mind sees
 it as others on its card).
 
+**Minds that take turns** (`"turns": true` in a mind's ask, in `serve --minds` or POST
+`/engine/v1/minds`; off by default, and a mind without it behaves as it always did). When a call wakes
+a turns-mind, or POST lays it, and its cards lack the room (the fit says no), the engine puts the
+least recently used other turns-mind that shares a card with it to sleep (its slots saved as
+`DELETE` does, its entry kept, so its next call wakes it and lays its slots back) and lays the called
+one; it fits again after each sleep, and fails as before (`too_big`, `mind_unknown` to the call)
+when no such mind is left. Only turns-minds are ever put to sleep so, and an idle one is chosen
+before a busy one. A mind with calls in the air drains first: it is not stopped until they have
+landed (up to 120 s), and calls that come to it meanwhile wait at its door and are answered once it
+is laid again, in its own turn. Turns are taken one at a time, through one gate: when several calls
+wait for a turn, the one with the lowest `X-Easy-Priority` goes first, ties by arrival. A turn does
+not begin while the minds are giving way to a game (`--yield-to-games`).
+
 ### 7n. Prompt cache health
 
 Every completion the engine passes on, to the main model (`main`) or to a mind (`/minds/<name>/`),

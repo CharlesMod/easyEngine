@@ -167,7 +167,7 @@ var errWiden = errors.New("the prompt does not fit a slot")
 
 func (a *API) mindOnce(w http.ResponseWriter, r *http.Request, name, path string, mayWiden bool, body []byte) (o mindTry) {
 	// the door: a call to a mind being laid or re-formed waits here, then is counted in the air
-	base, leave, ok := a.S.MindEnter(r.Context(), name)
+	base, leave, ok := a.S.MindEnter(run.WithPriority(r.Context(), run.PriorityOf(r.Header)), name)
 	if !ok {
 		if a.S.MindsAway() {
 			failCode(w, 503, "minds_away", "the minds have given way to another program on the card; try again")

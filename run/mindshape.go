@@ -60,6 +60,23 @@ func (s *Supervisor) SetMindsFile(path string) {
 // leave. ok is false when no mind of that name is ready.
 func (s *Supervisor) MindEnter(ctx context.Context, name string) (url string, leave func(), ok bool) {
 	s.minds.mu.Lock()
+	if s.minds.waiting == nil {
+		s.minds.waiting, s.minds.lastUse = map[string]int{}, map[string]time.Time{}
+	}
+	s.minds.waiting[name]++
+	s.minds.lastUse[name] = time.Now() // Clock: when the mind was last called, for whose turn is next
+	s.minds.mu.Unlock()
+	defer func() {
+		s.minds.mu.Lock()
+		s.minds.waiting[name]--
+		s.turnPokeLocked()
+		s.minds.mu.Unlock()
+	}()
+	return s.mindEnter(ctx, name)
+}
+
+func (s *Supervisor) mindEnter(ctx context.Context, name string) (url string, leave func(), ok bool) {
+	s.minds.mu.Lock()
 	woke := false
 	for {
 		for {
@@ -83,7 +100,7 @@ func (s *Supervisor) MindEnter(ctx context.Context, name string) (url string, le
 				return "", nil, false
 			}
 		}
-		if m, found := s.minds.m[name]; (found && m.Phase != "ended") || woke || !s.minds.asks[name].Sleep || s.minds.away {
+		if m, found := s.minds.m[name]; (found && m.Phase != "ended") || woke || !(s.minds.asks[name].Sleep || s.minds.asks[name].Turns) || s.minds.away {
 			// (while the minds have given way, a call does not wake one: only the give-way's coming back lays them)
 			break
 		}
@@ -91,6 +108,7 @@ func (s *Supervisor) MindEnter(ctx context.Context, name string) (url string, le
 		// lock, so every call that comes while it is laid waits there; a waking that fails is
 		// tried once per call, never again in a loop.
 		woke = true
+		prio := priorityFrom(ctx)
 		door := make(chan struct{})
 		if s.minds.shaping == nil {
 			s.minds.shaping = map[string]chan struct{}{}
@@ -98,7 +116,7 @@ func (s *Supervisor) MindEnter(ctx context.Context, name string) (url string, le
 		s.minds.shaping[name] = door
 		go func() {
 			t0 := time.Now()
-			m, err := s.StartMind(context.Background(), MindAsk{Name: name})
+			m, err := s.StartMind(WithPriority(context.Background(), prio), MindAsk{Name: name})
 			if err != nil {
 				s.logf("mind %s: not woken: %v", name, err)
 			} else {
@@ -142,6 +160,10 @@ func (s *Supervisor) MindEnter(ctx context.Context, name string) (url string, le
 			m.drained = nil
 		}
 		rest := m.InFlight == 0 && m.ask.Sleep
+		s.minds.lastUse[name] = time.Now()
+		if m.InFlight == 0 {
+			s.turnPokeLocked()
+		}
 		s.minds.mu.Unlock()
 		if rest {
 			go s.mindRest(name)

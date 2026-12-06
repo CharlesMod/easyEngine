@@ -908,3 +908,48 @@ func slotFileTokens(path string) []int32 {
 	}
 	return t
 }
+
+// MindFace is one mind as a client of the old single-model engine would read it: its model, its
+// phase in that engine's words, and its shape. A mind that is asleep or stopped but wakes on a
+// call (Sleep or Turns) reads "ready", the call being what loads it. ok is false for no such mind.
+func (s *Supervisor) MindFace(name string) (model, phase string, shape fit.Shape, ok bool) {
+	s.minds.mu.Lock()
+	defer s.minds.mu.Unlock()
+	ask, asked := s.minds.asks[name]
+	wakes := asked && (ask.Sleep || ask.Turns)
+	model = ask.Model
+	if ask.Model == "" && ask.Path != "" {
+		model = strings.TrimSuffix(filepath.Base(ask.Path), filepath.Ext(ask.Path))
+	}
+	if m, laid := s.minds.m[name]; laid {
+		if m.Model != "" {
+			model = m.Model
+		} else if m.Path != "" {
+			model = strings.TrimSuffix(filepath.Base(m.Path), filepath.Ext(m.Path))
+		}
+		switch m.Phase {
+		case "ready":
+			phase = "ready"
+		case "starting":
+			phase = "loading"
+		default: // ended
+			phase = "sleeping"
+			if wakes {
+				phase = "ready"
+			}
+		}
+		return model, phase, m.Shape.Shape, true
+	}
+	if !asked {
+		return "", "", fit.Shape{}, false
+	}
+	switch {
+	case s.minds.shaping[name] != nil:
+		phase = "loading"
+	case wakes:
+		phase = "ready"
+	default:
+		phase = "sleeping"
+	}
+	return model, phase, fit.Shape{}, true
+}

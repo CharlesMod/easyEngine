@@ -1,7 +1,9 @@
 package api
 
 import (
+	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"path"
 	"strings"
 )
@@ -22,6 +24,13 @@ func (a *API) AliasHandler(mind string, anyHost bool, tokens Checker, open bool)
 	return a.gateFor(listenerPolicy{anyHost: anyHost, tokens: tokens, open: open}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		route, ok := aliasRoute(r)
 		if !ok {
+			if r.Method == http.MethodGet && a.S != nil {
+				switch path.Clean("/" + r.URL.Path) {
+				case "/engine/v1/hello", "/engine/v1/status":
+					a.aliasFace(w, r, main, mind)
+					return
+				}
+			}
 			main.ServeHTTP(w, r)
 			return
 		}
@@ -82,4 +91,45 @@ func ParseAlias(s string) (hostport, mind string, ok bool) {
 		return "", "", false
 	}
 	return s[:i], s[i+1:], true
+}
+
+// aliasFace answers hello and status on an alias as the old single-model engine did: the main
+// handler's answer (its gate, its reduction for a paired token, every other field) with the model,
+// the phase and the shape the bound mind's. A mind asleep or stopped that wakes on a call (Sleep,
+// Turns) reads "ready". The engine's own "stopping" and a refusal stay as they were.
+func (a *API) aliasFace(w http.ResponseWriter, r *http.Request, main http.Handler, mind string) {
+	rec := httptest.NewRecorder()
+	main.ServeHTTP(rec, r)
+	body := rec.Body.Bytes()
+	var doc map[string]any
+	model, phase, shape, ok := a.S.MindFace(mind)
+	if rec.Code == http.StatusOK && ok && json.Unmarshal(body, &doc) == nil && doc != nil {
+		if doc["phase"] != "stopping" {
+			doc["phase"] = phase
+			if _, has := doc["message"]; has {
+				doc["message"] = map[string]string{"ready": "Ready", "loading": "Loading", "sleeping": "Model not loaded"}[phase]
+			}
+		}
+		doc["model_name"] = model
+		doc["model_codename"], doc["model_codename_full"] = "", ""
+		if _, has := doc["model_id"]; has || path.Base(r.URL.Path) == "hello" {
+			doc["model_id"] = model
+		}
+		if path.Base(r.URL.Path) == "status" {
+			doc["model"] = model
+			if shape.Slots > 0 {
+				doc["shape"] = shape
+			}
+		}
+		if b, err := json.Marshal(doc); err == nil {
+			body = b
+		}
+	}
+	for k, v := range rec.Header() {
+		if k != "Content-Length" {
+			w.Header()[k] = v
+		}
+	}
+	w.WriteHeader(rec.Code)
+	w.Write(body)
 }

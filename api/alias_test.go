@@ -1,6 +1,7 @@
 package api_test
 
 import (
+	"encoding/json"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -140,5 +141,68 @@ func TestAliasWakesASleepingMind(t *testing.T) {
 	defer none.Close()
 	if c, b, _ := do(t, "POST", none.URL+"/v1/chat/completions", `{}`, with(csrf, bearer("k"))); c != 404 || !strings.Contains(b, "mind_unknown") {
 		t.Errorf("unknown mind: %d %s", c, b)
+	}
+}
+
+func aliasFor(ae *aliasEnv, mind string) *httptest.Server {
+	a := &api.API{S: ae.sup, AnyHost: true, Tokens: tokenOK{"k": tokens.MasterID}}
+	return httptest.NewServer(a.AliasHandler(mind, true, tokenOK{"k": tokens.MasterID}, false))
+}
+
+func aliasJSON(t *testing.T, url string) map[string]any {
+	t.Helper()
+	c, b, _ := do(t, "GET", url, "", bearer("k"))
+	var m map[string]any
+	if c != 200 || json.Unmarshal([]byte(b), &m) != nil {
+		t.Fatalf("GET %s: %d %s", url, c, b)
+	}
+	return m
+}
+
+func TestAliasHelloAndStatusDescribeTheMind(t *testing.T) {
+	ae := aliasServer(t)
+	srv := aliasFor(ae, "campfire")
+	defer srv.Close()
+	h := aliasJSON(t, srv.URL+"/engine/v1/hello")
+	if h["phase"] != "ready" || h["model_name"] != "cat-model-1" || h["model_id"] != "cat-model-1" || h["engine"] != "easy-engine" {
+		t.Errorf("alias hello: %v", h)
+	}
+	s := aliasJSON(t, srv.URL+"/engine/v1/status")
+	sh, _ := s["shape"].(map[string]any)
+	if s["phase"] != "ready" || s["model_name"] != "cat-model-1" || s["model"] != "cat-model-1" || sh["slots"] != float64(1) {
+		t.Errorf("alias status: %v", s)
+	}
+	if _, has := s["version"]; !has {
+		t.Errorf("other status fields were dropped: %v", s)
+	}
+	// the main listener is unchanged
+	mh := aliasJSON(t, ae.main.URL+"/engine/v1/hello")
+	if mh["model_name"] == "cat-model-1" {
+		t.Errorf("main hello was rewritten: %v", mh)
+	}
+}
+
+func TestAliasPhaseOfAMindThatWakesOnCall(t *testing.T) {
+	ae := aliasServer(t)
+	ae.sup.Register(run.MindAsk{Name: "nap", Model: "cat-model-3", Sleep: true, Cards: []int{0}})
+	ae.sup.Register(run.MindAsk{Name: "turn", Model: "cat-model-4", Turns: true, Cards: []int{0}})
+	ae.sup.Register(run.MindAsk{Name: "off", Model: "cat-model-5", Cards: []int{0}})
+	for _, tc := range []struct{ mind, phase, model string }{
+		{"nap", "ready", "cat-model-3"}, {"turn", "ready", "cat-model-4"}, {"off", "sleeping", "cat-model-5"},
+	} {
+		srv := aliasFor(ae, tc.mind)
+		for _, p := range []string{"/engine/v1/hello", "/engine/v1/status"} {
+			m := aliasJSON(t, srv.URL+p)
+			if m["phase"] != tc.phase || m["model_name"] != tc.model {
+				t.Errorf("%s %s: %v", tc.mind, p, m)
+			}
+		}
+		srv.Close()
+	}
+	// a name that is no mind's leaves the engine's own answer
+	srv := aliasFor(ae, "ghost")
+	defer srv.Close()
+	if m := aliasJSON(t, srv.URL+"/engine/v1/status"); m["model_name"] == "ghost" {
+		t.Errorf("ghost: %v", m)
 	}
 }

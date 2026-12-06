@@ -1,0 +1,221 @@
+package run_test
+
+import (
+	"context"
+	"encoding/json"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/CharlesMod/easyEngine/core/fit"
+	"github.com/CharlesMod/easyEngine/internal/testkit"
+	"github.com/CharlesMod/easyEngine/run"
+)
+
+// fakeMax is a ctx the estimate holds on the test card by a wide margin; fake minds take 227 MiB
+// and 0.00119 a token (the estimate's own slope), so the estimate is 18 MiB short, as a real one
+// can be, and the book's reading is what corrects it.
+const fakeMax = 8_000_000
+
+func rangedAsk(e *testkit.Env, name string, max, floor int) run.MindAsk {
+	a := mindAsk(e, name, false)
+	a.MarginMiB = 128 // a mind's own default
+	a.Ctx, a.CtxFloor = max, floor
+	return a
+}
+
+func mindCtx(s *run.Supervisor, name string) int {
+	for _, m := range s.Minds() {
+		if m.Name == name {
+			return m.CtxPerSlot
+		}
+	}
+	return -1
+}
+
+// fitsAt says whether the engine's fit holds the ask at a plain ctx.
+func fitsAt(t *testing.T, s *run.Supervisor, a run.MindAsk, ctx int) bool {
+	t.Helper()
+	q := a.FitAsk
+	q.Ctx, q.CtxFloor = ctx, 0
+	ans, err := s.Fit(context.Background(), q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(ans.Alone) > 0 && ans.Alone[0].Fits == "yes"
+}
+
+func TestRangeParse(t *testing.T) {
+	var a run.MindAsk
+	if err := json.Unmarshal([]byte(`{"name":"b","path":"/x.gguf","cards":[0],"ctx_per_slot":{"max":131072,"floor":65536},"margin_mib":600}`), &a); err != nil {
+		t.Fatal(err)
+	}
+	if a.Ctx != 131072 || a.CtxFloor != 65536 || a.MarginMiB != 600 {
+		t.Fatalf("range: %+v", a)
+	}
+	var p run.MindAsk
+	if err := json.Unmarshal([]byte(`{"name":"b","ctx_per_slot":65536}`), &p); err != nil {
+		t.Fatal(err)
+	}
+	if p.Ctx != 65536 || p.CtxFloor != 0 || p.MarginMiB != 128 {
+		t.Fatalf("plain: %+v (a mind's margin defaults to 128 MiB)", p)
+	}
+	if err := json.Unmarshal([]byte(`{"name":"b","ctx_per_slot":{"max":100,"floor":65536}}`), &p); err == nil {
+		t.Fatal("a floor over the max was taken")
+	}
+}
+
+func TestRangePicksLargestThatFits(t *testing.T) {
+	e, s := turnsEnvPer(t, "", "0.00119")
+	a := rangedAsk(e, "r", fakeMax, 8192)
+	// the edge of the fit, asked before any laying (so before any reading): a step that fits, and the next that does not
+	want := 8192
+	for step := 1 << 23; step >= 4096; step /= 2 {
+		if want+step < fakeMax && fitsAt(t, s, a, want+step) && (want+step-8192)%4096 == 0 {
+			want += step
+		}
+	}
+	if !fitsAt(t, s, a, want) || fitsAt(t, s, a, want+4096) || want <= 8192 {
+		t.Fatalf("test edge %d is not an edge", want)
+	}
+	m, err := s.StartMind(context.Background(), a)
+	if err != nil || m.Phase != "ready" {
+		t.Fatalf("%v %+v", err, m)
+	}
+	if got := mindCtx(s, "r"); got != want || m.CtxPerSlot != want {
+		t.Fatalf("picked %d (laid %d), the largest step that fits is %d", got, m.CtxPerSlot, want)
+	}
+}
+
+func TestPlainIntIsUnchanged(t *testing.T) {
+	e, s := turnsEnv(t, "")
+	a := mindAsk(e, "p", false)
+	if _, err := s.StartMind(context.Background(), a); err != nil {
+		t.Fatal(err)
+	}
+	if got := mindCtx(s, "p"); got != 8192 {
+		t.Fatalf("plain ctx became %d", got)
+	}
+	for _, m := range s.Minds() {
+		if m.Name == "p" && (m.CtxMax != 0 || m.CtxFloor != 0) {
+			t.Fatalf("a plain mind reports a range: %+v", m)
+		}
+	}
+}
+
+func TestMeasuredBookBeatsEstimate(t *testing.T) {
+	e, s := turnsEnvPer(t, "", "0.00119")
+	a := rangedAsk(e, "r", fakeMax, 8192)
+	vramAt := func(ctx, credit int) (int, fit.Basis) {
+		q := a.FitAsk
+		q.Ctx, q.CtxFloor, q.CreditMiB = ctx, 0, credit // credit: the mind's own memory counted free
+		ans, err := s.Fit(context.Background(), q)
+		if err != nil || len(ans.Alone) == 0 || ans.Alone[0].Shape == nil {
+			t.Fatalf("%v %+v", err, ans)
+		}
+		return ans.Alone[0].Shape.VRAMMiB, ans.Alone[0].Basis
+	}
+	// the estimate's pick and figure, before any reading is in the book
+	qe := a.FitAsk
+	qe.Ctx, qe.CtxFloor = fakeMax, 8192
+	pre, err := s.Fit(context.Background(), qe)
+	if err != nil || len(pre.Alone) == 0 || pre.Alone[0].Shape == nil {
+		t.Fatalf("%v %+v", err, pre)
+	}
+	c := pre.Alone[0].Shape.CtxPerSlot
+	first := 8192 + (c-8192)/4096*4096
+	estimated, basis := vramAt(first, 0)
+	if basis == fit.Measured {
+		t.Fatal("measured before any reading")
+	}
+	if _, err := s.StartMind(context.Background(), a); err != nil {
+		t.Fatal(err)
+	}
+	if got := mindCtx(s, "r"); got != first {
+		t.Fatalf("laid at %d, the estimate's step %d", got, first)
+	}
+	until(t, "the book takes the mind's reading", func() bool {
+		_, basis := vramAt(first, 1<<20)
+		return basis == fit.Measured
+	})
+	measured, _ := vramAt(first, 1<<20)
+	if measured < estimated+10 {
+		t.Fatalf("the book's reading %d MiB is not over the estimate's %d", measured, estimated)
+	}
+	s.StopMind("r")
+	m, err := s.StartMind(context.Background(), a)
+	if err != nil || m.Phase != "ready" {
+		t.Fatalf("%v %+v", err, m)
+	}
+	got := mindCtx(s, "r")
+	s.StopMind("r")
+	if got > first {
+		t.Fatalf("the measured pick %d is over the estimate's %d", got, first)
+	}
+	if !fitsAt(t, s, a, got) || fitsAt(t, s, a, got+4096) {
+		t.Fatalf("with a measured reading the pick %d is not the edge of the fit", got)
+	}
+}
+
+func startsOf(e *testkit.Env) int { return len(e.Starts()) }
+
+func TestRangeOOMRetriesOnceThenStops(t *testing.T) {
+	e, s := turnsEnvPer(t, "", "0.00119")
+	a := rangedAsk(e, "r", fakeMax, 8192)
+	// the server's load fails just above the step under the one the estimate picks
+	q := a.FitAsk
+	q.Ctx, q.CtxFloor = fakeMax, 8192
+	ans, err := s.Fit(context.Background(), q)
+	if err != nil || len(ans.Alone) == 0 || ans.Alone[0].Shape == nil {
+		t.Fatalf("%v %+v", err, ans)
+	}
+	est := ans.Alone[0].Shape.CtxPerSlot
+	writeCtl(t, e, "oom_above", strconv.Itoa(est-4096))
+	m, err := s.StartMind(context.Background(), a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := startsOf(e); n != 2 || m.Phase != "ready" || m.CtxPerSlot >= est {
+		t.Fatalf("starts %d, phase %s ctx %d: want one retry that comes up under %d", n, m.Phase, m.CtxPerSlot, est)
+	}
+	s.StopMind("r")
+	// nothing loads above the floor's step: one retry, no more
+	writeCtl(t, e, "oom_above", "9000")
+	before := startsOf(e)
+	m, err = s.StartMind(context.Background(), a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := startsOf(e) - before; n != 2 || m.Phase != "ended" {
+		t.Fatalf("%d starts, phase %s: want one retry and then the mind ended", n, m.Phase)
+	}
+}
+
+func TestRangeGrowsWhenRoomFrees(t *testing.T) {
+	e, s := turnsEnvPer(t, "", "0.00119")
+	x := mindAsk(e, "x", false)
+	if _, err := s.StartMind(context.Background(), x); err != nil {
+		t.Fatal(err)
+	}
+	a := rangedAsk(e, "r", fakeMax, 8192)
+	m, err := s.StartMind(context.Background(), a)
+	if err != nil || m.Phase != "ready" {
+		t.Fatalf("%v %+v", err, m)
+	}
+	before := mindCtx(s, "r")
+	if err := s.StopMind("x"); err != nil { // the event: x's memory is free
+		t.Fatal(err)
+	}
+	until(t, "r grows once x is gone", func() bool { return mindCtx(s, "r") > before })
+}
+
+func TestMindsReportCtx(t *testing.T) {
+	e, s := turnsEnvPer(t, "", "0.00119")
+	if _, err := s.StartMind(context.Background(), rangedAsk(e, "r", fakeMax, 8192)); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := json.Marshal(s.Minds())
+	if !strings.Contains(string(b), `"ctx_per_slot"`) || !strings.Contains(string(b), `"ctx_max":8000000`) {
+		t.Fatalf("minds do not report ctx: %s", b)
+	}
+}

@@ -671,7 +671,7 @@ func (s *Supervisor) startMind(ctx context.Context, a MindAsk) (Mind, error) {
 	if _, ok := s.minds.given[a.Name]; !ok {
 		s.minds.given[a.Name] = [2]int{a.Slots, shape.CtxPerSlot}
 	}
-	mr := &mindRun{ask: a, inAir: map[int]int{}, Mind: Mind{Name: a.Name, Model: ans.Model, Path: ans.Path, Cards: append([]int(nil), a.Cards...), Shape: shape,
+	mr := &mindRun{ask: a, inAir: map[int]int{}, Mind: Mind{Name: a.Name, Model: ans.Model, Path: ans.Path, Cards: append([]int(nil), a.Cards...), Shape: shape, CtxPerSlot: shape.CtxPerSlot,
 		Phase: "starting", Port: port, Started: time.Now(), Log: logPath,
 		Sampler: samplerID, Spec: spec, Notes: notes, NUMA: max(numaNode, 0), DefaultSampler: a.DefaultSampler, profiles: profiles, projector: a.Projector != "", LastShape: note}, ready: make(chan struct{})}
 	url := fmt.Sprintf("http://127.0.0.1:%d", port)

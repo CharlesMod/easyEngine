@@ -2354,6 +2354,31 @@ cannot see further).
 
 The counts start again when a mind is laid or the main model's server comes up.
 
+### 7p. A mind's ctx as a range
+
+A mind may give `ctx_per_slot` as `{"max": N, "floor": F}`; a plain number is that ctx exactly, as
+before. At laying the engine takes the largest ctx in [floor, max], 4096 tokens a step from the
+floor, that the card holds: its free memory less the margin, from the book's reading of that file
+on that card where it has one, else the estimate. A mind's margin is 128 MiB (the yield floor)
+unless it names `margin_mib`; the game profile's fit keeps `max(512, 4%)`.
+
+- The estimate of a model with its own MTP head (`draft-mtp`, no drafter file) counts the draft
+  context: one full-attention layer's cache at the draft's types (`-ctkd`/`-ctvd`, f16 unless
+  given) and two buffers of `-ub x vocabulary x 4` bytes. On the bonfire case (dense 27B Q3_K_XL,
+  64k, q4_0, -ub 512) the estimate was 13807 MiB, the card took 14400 at ready and 14414 after a
+  call; it is now 14380.
+- After a laying, `calibrateMind` reads what the server took and keeps it in the book
+  (`Book.Calibrate`, run/minds.go); the next fit of that file on that card is measured.
+- A laying that ends out of memory is laid once more at the step under the ctx that failed, and
+  not again. A mind that ends out of memory on a request after it was up is laid a step under, each
+  such failure lowering the ceiling it may be laid at, down to the floor.
+- Growth is by event: another mind slept or stopped, others held less on the card (the room
+  watch), or the mind went idle. An idle ready mind below its max whose room has changed since it
+  was last looked at is re-formed to the larger ctx that fits (its own memory counted free); calls
+  wait at the door as in a re-forming. A room that frees lifts the ceiling an out-of-memory set.
+- `GET /engine/v1/minds` and the `meta` of `GET /v1/models` say `ctx_per_slot` (now) and, for a
+  range, `ctx_max` and `ctx_floor`. A shape asked of `POST .../shape` is a ctx asked: the range is let go.
+
 ### 7o. Re-forming a mind while the engine runs
 
 `POST /engine/v1/minds/<name>/shape {"slots": n, "ctx_per_slot": c, "drain_s": bound}` re-forms a

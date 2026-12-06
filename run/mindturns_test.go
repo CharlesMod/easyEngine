@@ -5,6 +5,7 @@ package run_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -28,10 +29,19 @@ import (
 // card is 16384 MiB, 9800 of it another program's, and each fake mind holds 5500 + 0.05 per token.
 // The room is sensed from the fake servers that live (their vram.<pid> files).
 func turnsEnv(t *testing.T, chatDelay string) (*testkit.Env, *run.Supervisor) {
+	return turnsEnvPer(t, chatDelay, "")
+}
+
+// turnsEnvPer is turnsEnv with each fake mind's card memory per token of ctx named (per "" keeps 0.05).
+func turnsEnvPer(t *testing.T, chatDelay, per string) (*testkit.Env, *run.Supervisor) {
 	t.Helper()
 	testkit.SkipWindows(t)
 	e := testkit.New(t)
 	e.InstallFake()
+	if per != "" {
+		e.Llama["FAKELLAMA_VRAM_PER_TOKEN"] = per
+		e.Llama["FAKELLAMA_VRAM_BASE_MIB"] = "227"
+	}
 	if chatDelay != "" {
 		e.Llama["FAKELLAMA_CHAT_DELAY"] = chatDelay
 	}
@@ -60,6 +70,15 @@ func turnsEnv(t *testing.T, chatDelay string) (*testkit.Env, *run.Supervisor) {
 		}
 	}
 	cfg.Others = func(context.Context, probe.GPU, []int) (int, error) { return 0, nil }
+	if per != "" { // a mind's card memory is read back from the fake server's own word, as nvidia-smi would say it
+		cfg.Measure = func(_ context.Context, pid int) (int, error) {
+			b, err := os.ReadFile(filepath.Join(e.Ctl, fmt.Sprintf("vram.%d", pid)))
+			if err != nil {
+				return 0, err
+			}
+			return strconv.Atoi(strings.TrimSpace(string(b)))
+		}
+	}
 	return e, e.StartSup(cfg)
 }
 

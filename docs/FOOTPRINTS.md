@@ -97,6 +97,46 @@ Speed on the P40 (mean of the 15-row grid, b12651 / b12680): decode 1.012 (e2b),
 fitcheck output: `~/.local/share/rimworld-hermes-engine/pin/` (`sweep-b12651.csv`, `sweep-b12680.csv`,
 `fit-b12651.txt`, `fit-b12680.txt`).
 
+## Pascal: b12651-easy1 against easy2 (2026-12-05)
+
+What the two Pascal cards in the hive do, read with microbenchmarks: **Tesla P40** (sm_61, 24 GB):
+fp32 matmul 8.65 TFLOPS, fp16-storage cuBLAS 10.0, bf16 4.70, fp64 0.34, copy 291 GB/s, int8 dp4a,
+fp16 arithmetic at 1/64 rate. **Tesla P100** (sm_60, 16 GB): fp32 7.95, fp16-storage 8.4, bf16 5.97,
+fp64 4.39, copy 539 GB/s, no dp4a (so llama.cpp's MMQ is not used on it: quantized matmuls are
+dequantized to cuBLAS, and the fp16 paths matter).
+
+easy2 differs from easy1 by native sm_60/sm_61 SASS in the CUDA 12 build (easy1 JITs a P40 from
+sm_61 PTX and a P100 from sm_50 PTX, without fp16 paths), the chunk-views fix (no speed effect)
+and the K-quant MMQ scale multiply in fp32 on sm_61. `llama-bench -ngl 99 -fa 1 -ctk q8_0 -ctv q8_0
+-t 14 -r 3`, Poe's second P40 (PCIe 84:00.0), pinned to its node (numactl node 1, cpus 14-27,42-55),
+CUDA 12.9 local build with the release workflow's options; tokens/s:
+
+| model | test | easy1 | easy2 | change |
+|---|---|---|---|---|
+| bees: gemma-4-26B-A4B abl Q5_0 (MoE) | pp512 | 1286.6 | 1284.0 | -0.2 % |
+| | pp2048 | 1109.3 | 1106.9 | -0.2 % |
+| | tg128 | 56.38 | 56.34 | 0 |
+| | pp512 @ d16384 | 482.0 | 479.4 | -0.5 % |
+| | tg128 @ d16384 | 44.91 | 44.81 | -0.2 % |
+| gemma-4-E2B-it Q4_K_M (dense, Q4_K/Q6_K) | pp512 | 5985.7 | 6144.2 | **+2.6 %** |
+| | pp2048 | 5583.3 | 5696.2 | **+2.0 %** |
+| | tg128 | 90.63 | 90.49 | 0 |
+| Qwen3.8-27B Q3_K_XL (dense, mostly Q3_K) | pp512 | 305.6 | 306.0 | +0.1 % |
+| | pp2048 | 299.0 | 300.4 | +0.5 % |
+| | tg128 | 14.32 | 14.30 | 0 |
+
+On a P40 native SASS and the driver's JIT of sm_61 PTX run the same code: bees (Q5_0/Q5_1/Q8_0, no
+K-quants) does not move, as expected; the fp32 scale patch gives +2-2.6 % prompt speed on a dense
+K-quant model and nothing on Q3_K (not patched) or decode. The gain of easy2 on the P40 is the first
+load (no JIT) and the crash fix; on the P100 it is the fp16 paths (not measured yet: Epona's card was
+busy; `~/p40-bench/easy2/bench-p100.sh` on Poe runs the same comparison there). Raw output:
+`~/p40-bench/easy2/results/poe-p40/`.
+
+The chunk-views crash, before and after (Gemma 4 26B UD-Q4_K_XL, `-c 262144 -np 2 --no-kv-unified
+-ctk q8_0 -ctv q8_0`, two rounds of two 4.7k-token requests): easy1 dies on the second round's
+prompt-cache save (`ggml-backend.cpp:697: GGML_ASSERT(tensors[i]->data != NULL && "tensor not
+allocated")` under `llama_io_write_host`); easy2 serves all three rounds.
+
 ## Measured but not shipped
 
 Ling 3.0-tiny (Q4_K_M, bailingmoe3: MLA plus linear attention, 4.76 GB, MoE with 23 expert layers) was

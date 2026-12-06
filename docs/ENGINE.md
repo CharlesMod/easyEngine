@@ -139,7 +139,7 @@ fsync and rename:
 APIs; never hand-typed hashes). `-repo owner/name` (default `ggml-org/llama.cpp`) picks the repo
 whose releases carry the llama.cpp builds, and `-llama-tag` takes `bNNNN` or a patched
 `bNNNN-easyN` (the full tag is what the catalog records), e.g. `-repo CharlesMod/llama.cpp
--llama-tag b12651-easy1`. A newer catalog may be placed at `<data>/catalog.json` and
+-llama-tag b12651-easy2`. A newer catalog may be placed at `<data>/catalog.json` and
 wins when its `version` is higher. A catalog is checked when it is read (`catalog.Parse`): ids and
 file names may use only letters, digits, `.`, `_` and `-` (no slash, no leading dot); a download
 url must be `https` (plain `http` only for 127.0.0.1, localhost or ::1) and must come with a
@@ -267,10 +267,25 @@ Hugging Face and keeps `llama`, `uv` and `agent_runtime` as they are in the file
 ### Which llama.cpp build (catalog version 10)
 
 The engine runs the patched build made for the hive (fork `CharlesMod/llama.cpp`, tag
-`b12651-easy1`: upstream b12651 plus CUDA buffers in 256 MiB chunks, CUDA buffers laid by the
+`b12651-easy2`: upstream b12651 plus CUDA buffers in 256 MiB chunks, CUDA buffers laid by the
 driver's VMM (`GGML_CUDA_VMM_BUFFERS`, on by default with one device; the engine pins one card),
-the line `easy: slot N released, idle`, a Gemma 4 tool-args grammar fix; patch set e69b6a67), not
-stock llama-server.
+the line `easy: slot N released, idle`, a Gemma 4 tool-args grammar fix, a view never starting a
+new buffer (without it the 256 MiB chunks left trailing KV views unallocated and the prompt-cache
+save asserted with 2+ slots and a K/V tensor over 256 MiB), and the K-quant MMQ scale multiply in
+fp32 on sm_61; patch set 3b6523d3), not stock llama-server. b12651-easy1 (patch set e69b6a67) is
+the same less the last two patches and the Pascal archs below.
+
+- **Pascal (Tesla P40, P100).** The Linux CUDA 12.8 build carries upstream's default CUDA 12 arch
+  set (PTX 50, 61, 70, 75, 80, 90; SASS 86, 89, 120a) plus native SASS for **sm_60 and sm_61**
+  (easy2 on; easy1 had none). Without them a P40 JITs every kernel from sm_61 PTX at first load,
+  and a P100 can only JIT from sm_50 PTX, which compiles llama.cpp's fp16 paths out (they need
+  `__CUDA_ARCH__ >= 600`). CUDA 13 cannot build Pascal at all, so Pascal always gets the CUDA 12
+  build (the pre-Turing rule below). What the two cards are good at (measured on the hive's cards,
+  2026-12): P40 (sm_61) fp32 matmul 8.65 TFLOPS, fp16-storage cuBLAS 10.0, bf16 4.70, fp64 0.34,
+  copy 291 GB/s, int8 dp4a, fp16 arithmetic at 1/64 rate: quantized matmuls go through MMQ (dp4a).
+  P100 (sm_60) fp32 7.95, fp16-storage 8.4, bf16 5.97, fp64 4.39, copy 539 GB/s, no dp4a: MMQ is
+  not used, matmuls are dequantized to cuBLAS and fp16 paths matter. Benchmarks: docs/FOOTPRINTS.md,
+  "Pascal: b12651-easy1 against easy2".
 
 - **Rungs.** `llama` is an ordered list of releases, each `{tag, repo, patched, assets}`: the
   patched pin first, the stock upstream release second. A build of the stock rung is offered only
@@ -280,7 +295,7 @@ stock llama-server.
   failed: a failed patched build is followed by the next accelerator's build of the ladder, and a
   failed start is reported. gencatalog writes both rungs from the two releases:
   `go run ./tools/gencatalog -out catalog/catalog.json -version 10 -repo CharlesMod/llama.cpp
-  -llama-tag b12651-easy1` (the stock rung is `-stock-repo` default `ggml-org/llama.cpp`,
+  -llama-tag b12651-easy2` (the stock rung is `-stock-repo` default `ggml-org/llama.cpp`,
   `-stock-tag` default the pin's `b<N>`; only the builds the pin lacks are written). A catalog
   before version 10 (one `llamacpp` release) is still read, as a one-rung ladder (patched when its
   tag is `-easyN`).

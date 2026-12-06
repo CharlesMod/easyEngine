@@ -3,7 +3,7 @@
 // they come from the API's asset digest, the LFS object id, or a download-and-hash.
 //
 //	go run ./tools/gencatalog -out catalog/catalog.json -version 10 -llama-tag b12651 -uv-tag 0.13.10
-//	go run ./tools/gencatalog -out catalog/catalog.json -version 10 -repo CharlesMod/llama.cpp -llama-tag b12651-easy1
+//	go run ./tools/gencatalog -out catalog/catalog.json -version 10 -repo CharlesMod/llama.cpp -llama-tag b12651-easy2
 //
 // A patched pin (b<N>-easy<M>) writes two rungs: the pin, then stock upstream (-stock-repo,
 // -stock-tag, default b<N>) holding only builds for platforms the pin has none for.

@@ -1,9 +1,7 @@
 package api
 
 import (
-	"bytes"
 	"encoding/json"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -79,24 +77,27 @@ func (a *API) dispatchMind(w http.ResponseWriter, r *http.Request) bool {
 	if !ok || r.Method != http.MethodPost || r.Body == nil || !mindCaller(r) {
 		return false
 	}
-	b, _ := io.ReadAll(io.LimitReader(r.Body, maxSamplerBody+1))
-	r.Body = struct {
-		io.Reader
-		io.Closer
-	}{io.MultiReader(bytes.NewReader(b), r.Body), r.Body}
-	if len(b) > maxSamplerBody {
-		return false
+	// the body is read as the main route reads it (bounded in silence, time and size); a body
+	// that does not arrive is answered here as it would be there. It is held on the request, so
+	// the main route (or the mind's proxy) takes it from there.
+	give, ok := a.readBody(w, r, localCaller(r))
+	if !ok {
+		return true
 	}
+	b := bodyOf(r)
 	var in struct {
 		Model string `json:"model"`
 	}
 	if json.Unmarshal(b, &in) != nil {
+		give()
 		return false
 	}
 	name := a.mindFor(in.Model)
 	if name == "" {
+		give()
 		return false
 	}
+	defer give()
 	r.URL.Path, r.URL.RawPath = "/minds/"+name+route, ""
 	a.mindProxy(w, r)
 	return true

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -16,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/CharlesMod/easyEngine/api"
 	"github.com/CharlesMod/easyEngine/internal/testkit"
 	"github.com/CharlesMod/easyEngine/probe"
 	"github.com/CharlesMod/easyEngine/probe/gpusense"
@@ -225,6 +227,9 @@ func TestMindsWithoutTurnsAreAsToday(t *testing.T) {
 	if _, ok := callMind(s, "b", 0); ok {
 		t.Fatal("b answered though it does not fit")
 	}
+	if nr := s.MindNoRoom("b"); nr == nil || nr.Fit == nil || nr.Fit.NeedMiB <= nr.Fit.FreeMiB || s.MindNoRoom("a") != nil {
+		t.Fatalf("no room not recorded for b: %+v", nr)
+	}
 	if phaseOf(s, "a") != "ready" || phaseOf(s, "b") != "asleep" {
 		t.Fatalf("a %s b %s", phaseOf(s, "a"), phaseOf(s, "b"))
 	}
@@ -242,5 +247,38 @@ func TestMindsWithoutTurnsAreAsToday(t *testing.T) {
 	}
 	if phaseOf(s, "a") != "ready" {
 		t.Fatalf("a %s", phaseOf(s, "a"))
+	}
+}
+
+// A call to a sleeping mind that cannot be woken for want of room is told so: 503 mind_no_room
+// with the MiB it needs and the MiB free; a name that is no mind's stays 404 mind_unknown.
+func TestMindCallNoRoomIs503(t *testing.T) {
+	e, s := turnsEnv(t, "")
+	if _, err := s.StartMind(context.Background(), mindAsk(e, "a", false)); err != nil {
+		t.Fatal(err)
+	}
+	b := mindAsk(e, "b", false)
+	b.Sleep = true
+	s.Register(b)
+	srv := httptest.NewServer((&api.API{S: s}).Handler())
+	defer srv.Close()
+	post := func(name string) (int, string) {
+		rq, _ := http.NewRequest("POST", srv.URL+"/minds/"+name+"/v1/chat/completions", strings.NewReader(`{"messages":[]}`))
+		rq.Header.Set("Content-Type", "application/json")
+		rq.Header.Set("Origin", srv.URL)
+		resp, err := http.DefaultClient.Do(rq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(body)
+	}
+	c, body := post("b")
+	if c != 503 || !strings.Contains(body, `"code":"mind_no_room"`) || !strings.Contains(body, "mind b") || !strings.Contains(body, "MiB are free") || !strings.Contains(body, "will load once the room is there") {
+		t.Errorf("no room: %d %s", c, body)
+	}
+	if c, body := post("ghost"); c != 404 || !strings.Contains(body, "mind_unknown") {
+		t.Errorf("unknown: %d %s", c, body)
 	}
 }

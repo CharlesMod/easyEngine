@@ -3,6 +3,7 @@ package run
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -114,11 +115,21 @@ func (s *Supervisor) mindEnter(ctx context.Context, name string) (url string, le
 			s.minds.shaping = map[string]chan struct{}{}
 		}
 		s.minds.shaping[name] = door
+		delete(s.minds.noRoom, name)
 		go func() {
 			t0 := time.Now()
 			m, err := s.StartMind(WithPriority(context.Background(), prio), MindAsk{Name: name})
 			if err != nil {
 				s.logf("mind %s: not woken: %v", name, err)
+				var me *MindError
+				if errors.As(err, &me) && me.Code == "too_big" {
+					s.minds.mu.Lock()
+					if s.minds.noRoom == nil {
+						s.minds.noRoom = map[string]*MindError{}
+					}
+					s.minds.noRoom[name] = me
+					s.minds.mu.Unlock()
+				}
 			} else {
 				s.logf("mind %s: woken by a call (%s in %.1f s)", name, m.Phase, time.Since(t0).Seconds())
 			}

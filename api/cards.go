@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httputil"
@@ -171,6 +172,10 @@ func (a *API) mindOnce(w http.ResponseWriter, r *http.Request, name, path string
 	if !ok {
 		if a.S.MindsAway() {
 			failCode(w, 503, "minds_away", "the minds have given way to another program on the card; try again")
+			return
+		}
+		if me := a.S.MindNoRoom(name); me != nil && me.Fit != nil {
+			failCode(w, 503, "mind_no_room", fmt.Sprintf("mind %s does not fit its cards now: it needs %d MiB and %d MiB are free on them; it will load once the room is there", name, me.Fit.NeedMiB, me.Fit.FreeMiB))
 			return
 		}
 		failCode(w, 404, "mind_unknown", "no mind of that name is ready (GET /engine/v1/minds)")

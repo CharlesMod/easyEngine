@@ -180,6 +180,9 @@ type mindReg struct {
 	asks map[string]MindAsk // every mind named, laid or not: POST {"name"} lays one again
 	// shaping holds the door of a mind being re-formed: closed when it is through
 	shaping map[string]chan struct{}
+	// noRoom is, by name, the last waking of a mind that failed for want of room (too_big): what
+	// the call that woke it is told. Cleared by the next waking that starts.
+	noRoom  map[string]*MindError
 	held    map[string]int // calls waiting at a held door
 	waiting map[string]int // calls inside MindEnter, by mind
 	lastUse map[string]time.Time
@@ -952,4 +955,12 @@ func (s *Supervisor) MindFace(name string) (model, phase string, shape fit.Shape
 		phase = "sleeping"
 	}
 	return model, phase, fit.Shape{}, true
+}
+
+// MindNoRoom is the last waking of the named mind that failed because it does not fit its cards
+// (nil when it did not fail so, or has been woken since).
+func (s *Supervisor) MindNoRoom(name string) *MindError {
+	s.minds.mu.Lock()
+	defer s.minds.mu.Unlock()
+	return s.minds.noRoom[name]
 }

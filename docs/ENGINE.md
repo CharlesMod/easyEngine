@@ -270,7 +270,8 @@ The engine runs the patched build made for the hive (fork `CharlesMod/llama.cpp`
 `b12651-easy1`: upstream b12651 plus CUDA buffers in 256 MiB chunks, CUDA buffers laid by the
 driver's VMM (`GGML_CUDA_VMM_BUFFERS`, on by default with one device; the engine pins one card),
 the line `easy: slot N released, idle`, a Gemma 4 tool-args grammar fix; patch set e69b6a67), not
-stock llama-server.
+stock llama-server. How that build follows upstream (the fork's `easy-follow` workflow, its
+releases `bNNNNN-easyK`, the rolling pin PR) and how to mend it: `docs/LLAMA-BUILD.md`.
 
 - **Rungs.** `llama` is an ordered list of releases, each `{tag, repo, patched, assets}`: the
   patched pin first, the stock upstream release second. A build of the stock rung is offered only

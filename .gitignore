@@ -1,4 +1,5 @@
 dist/
 /easy-engine
-.claude/
+.claude/*
+!.claude/agents/
 /fakellama

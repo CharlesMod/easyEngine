@@ -171,14 +171,14 @@ func (a *API) mindOnce(w http.ResponseWriter, r *http.Request, name, path string
 	base, leave, ok := a.S.MindEnter(run.WithPriority(r.Context(), run.PriorityOf(r.Header)), name)
 	if !ok {
 		if a.S.MindsAway() {
-			failCode(w, 503, "minds_away", "the minds have given way to another program on the card; try again")
+			openaiError(w, 503, "unavailable_error", "minds_away", "the minds have given way to another program on the card; try again", 5)
 			return
 		}
 		if me := a.S.MindNoRoom(name); me != nil && me.Fit != nil {
-			failCode(w, 503, "mind_no_room", fmt.Sprintf("mind %s does not fit its cards now: it needs %d MiB and %d MiB are free on them; it will load once the room is there", name, me.Fit.NeedMiB, me.Fit.FreeMiB))
+			openaiError(w, 503, "unavailable_error", "mind_no_room", fmt.Sprintf("mind %s does not fit its cards now: it needs %d MiB and %d MiB are free on them; it will load once the room is there", name, me.Fit.NeedMiB, me.Fit.FreeMiB), 5)
 			return
 		}
-		failCode(w, 404, "mind_unknown", "no mind of that name is ready (GET /engine/v1/minds)")
+		openaiError(w, 404, "invalid_request_error", "mind_unknown", "no mind of that name is ready (GET /v1/models)", 0)
 		return
 	}
 	defer leave()

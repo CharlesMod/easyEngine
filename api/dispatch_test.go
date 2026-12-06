@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/CharlesMod/easyEngine/api"
+	"github.com/CharlesMod/easyEngine/core/fit"
 	"github.com/CharlesMod/easyEngine/internal/testkit"
 	"github.com/CharlesMod/easyEngine/run"
 )
@@ -185,5 +186,70 @@ func TestModelsMindsOnly(t *testing.T) {
 		if h.Get("Content-Type") == "" {
 			t.Errorf("no content type")
 		}
+	}
+}
+
+func TestGenericOpenAIEndpoint(t *testing.T) {
+	testkit.SkipWindows(t)
+	e := testkit.New(t)
+	s, srv := serve(t, e, e.Config())
+	var hits atomic.Int32
+	port := fakeMind(t, "bonfire", &hits)
+	s.AdoptMind(run.Mind{Name: "bonfire", Model: "qwen4", Phase: "ready", Port: port, Cards: []int{0}, Shape: fit.CardsShape{Shape: fit.Shape{Slots: 2, CtxPerSlot: 65536}}}, false)
+	hdr := map[string]string{"Content-Type": "application/json"}
+
+	// GET /v1/models/{id} returns an OpenAI model object with context_length
+	c, body, _ := do(t, "GET", srv.URL+"/v1/models/bonfire", "", nil)
+	if c != 200 {
+		t.Fatalf("GET /v1/models/bonfire: %d %s", c, body)
+	}
+	var m map[string]any
+	if err := json.Unmarshal([]byte(body), &m); err != nil || m["id"] != "bonfire" || m["object"] != "model" || int(m["context_length"].(float64)) != 65536 {
+		t.Fatalf("unexpected model entry: %s", body)
+	}
+
+	// GET /v1/models/{missing} returns OpenAI 404 model_not_found naming available minds
+	c, body, _ = do(t, "GET", srv.URL+"/v1/models/missing", "", nil)
+	if c != 404 || !strings.Contains(body, `"code":"model_not_found"`) || !strings.Contains(body, "bonfire") {
+		t.Fatalf("GET /v1/models/missing: %d %s", c, body)
+	}
+
+	// POST /v1/embeddings dispatches by model
+	c, body, _ = do(t, "POST", srv.URL+"/v1/embeddings", `{"model":"bonfire","input":"hello"}`, hdr)
+	if c != 200 || !strings.Contains(body, `"/v1/embeddings"`) {
+		t.Fatalf("POST /v1/embeddings: %d %s", c, body)
+	}
+
+	// Minds-only engine defaults empty model to the sole hosted mind
+	c, body, _ = do(t, "POST", srv.URL+"/v1/chat/completions", `{"messages":[]}`, hdr)
+	if c != 200 || !strings.Contains(body, `"mind":"bonfire"`) {
+		t.Fatalf("sole mind default: %d %s", c, body)
+	}
+
+	// Minds-only engine returns OpenAI 404 model_not_found on unknown model
+	c, body, _ = do(t, "POST", srv.URL+"/v1/chat/completions", `{"model":"ghost","messages":[]}`, hdr)
+	if c != 404 || !strings.Contains(body, `"code":"model_not_found"`) || !strings.Contains(body, `"type":"invalid_request_error"`) {
+		t.Fatalf("unknown model on minds-only: %d %s", c, body)
+	}
+
+	// Named priority classes in run.PriorityOf
+	for raw, want := range map[string]int{
+		"": 0, "0": 0, "-3": 0, "keeper": 0, "urgent": 0,
+		"1": 1, "interactive": 1, "main": 1, "HIGH": 1,
+		"2": 2, "worker": 2, "code": 2, "normal": 2,
+		"3": 3, "background": 3, "art": 3, "low": 3, "batch": 3,
+	} {
+		h := http.Header{}
+		if raw != "" {
+			h.Set(run.PriorityHeader, raw)
+		}
+		if got := run.PriorityOf(h); got != want {
+			t.Errorf("PriorityOf(%q) = %d, want %d", raw, got, want)
+		}
+	}
+	fb := http.Header{}
+	fb.Set("X-Priority", "worker")
+	if got := run.PriorityOf(fb); got != 2 {
+		t.Errorf("PriorityOf(X-Priority: worker) = %d, want 2", got)
 	}
 }

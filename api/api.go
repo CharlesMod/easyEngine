@@ -113,6 +113,8 @@ func (a *API) mux() http.Handler {
 			a.mindProxy(w, r)
 		case (r.URL.Path == "/v1/models" || r.URL.Path == "/models") && r.Method == http.MethodGet:
 			a.modelsWithMinds(w, r)
+		case (strings.HasPrefix(r.URL.Path, "/v1/models/") || strings.HasPrefix(r.URL.Path, "/models/")) && r.Method == http.MethodGet:
+			a.modelByID(w, r)
 		case r.Method == http.MethodPost && a.dispatchMind(w, r):
 		case r.URL.Path == "/chat" || strings.HasPrefix(r.URL.Path, "/chat/"):
 			a.chat(w, r)

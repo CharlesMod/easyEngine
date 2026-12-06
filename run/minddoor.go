@@ -324,9 +324,35 @@ func (s *Supervisor) autoShape(name string, slots, ctx int, why string) (Reshape
 	return s.reformMind(name, ShapeAsk{Slots: slots, CtxPerSlot: ctx}, why, true)
 }
 
-// priorityOf reads X-Easy-Priority (none or not a number: 0).
+// PriorityOf reads X-Easy-Priority (falling back to X-Priority). Lower numbers
+// go first; none or invalid is 0 (highest). Negative values are clamped to 0.
+// Standard class names are accepted alongside integers:
+//   keeper / urgent / highest -> 0
+//   interactive / main / high -> 1
+//   worker / code / normal    -> 2
+//   background / art / low / batch -> 3
 func PriorityOf(h http.Header) int {
-	n, _ := strconv.Atoi(strings.TrimSpace(h.Get(PriorityHeader)))
+	raw := strings.TrimSpace(h.Get(PriorityHeader))
+	if raw == "" {
+		raw = strings.TrimSpace(h.Get("X-Priority"))
+	}
+	if raw == "" {
+		return 0
+	}
+	switch strings.ToLower(raw) {
+	case "keeper", "urgent", "highest":
+		return 0
+	case "interactive", "main", "high":
+		return 1
+	case "worker", "code", "normal":
+		return 2
+	case "background", "art", "low", "batch":
+		return 3
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 {
+		return 0
+	}
 	return n
 }
 

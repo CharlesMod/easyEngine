@@ -55,8 +55,11 @@ func mediaRefusal(r *http.Request) string {
 
 // mediaAuditTag is the llama.cpp build whose source the media audit (docs/ENGINE.md section 7h,
 // "Media from remote callers", the table of ways media enters a request) was done against.
-// TestMediaAuditMatchesPin fails when the catalog's pinned build moves off it.
-const mediaAuditTag = "b12651-easy1"
+// TestMediaAuditMatchesPin fails when the catalog's pinned build moves off it. Moved from
+// b12651-easy1 to b12651-easy2 on 2026-12-05 without a new audit: the two differ only in
+// ggml/src/ggml-backend.cpp, ggml/src/ggml-cuda/vecdotq.cuh and the release workflow and notes
+// (git diff --stat b12651-easy1 b12651-easy2), none of it on a path media enters by.
+const mediaAuditTag = "b12651-easy2"
 
 // textOnlyChatPath is a chat route a paired token may call: the body of a remote caller there must
 // pass the allow list of textOnlyChat as well as the deny scan.

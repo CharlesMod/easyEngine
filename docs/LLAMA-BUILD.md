@@ -2,7 +2,7 @@
 
 easyEngine runs a patched llama.cpp: upstream ggml-org/llama.cpp with the Hive's "easy" patch set on
 top, built and published from the fork CharlesMod/llama.cpp as releases named `bNNNNN-easyK`
-(upstream build NNNNN, our Kth release on it). The catalogue pins one such release as its first rung
+(upstream build NNNNN; K counts our releases over all builds, so b13005 after b12651-easy3 is b13005-easy4). The catalogue pins one such release as its first rung
 and upstream's stock build of the same number as its second (ENGINE.md §3, "Which llama.cpp build").
 
 This page says how that build is kept current and how to mend it. Its owner is the llama keeper
@@ -23,19 +23,21 @@ This page says how that build is kept current and how to mend it. Its owner is t
 
 ## The patch set
 
-As released in `b12651-easy3` (2026-12-06), ten source patches:
+As carried on upstream b13005 (`easy/b13005`, release `b13005-easy4`, 2026-12-06), nine source patches:
 
 1. one CUDA buffer is at most 256 MiB (`GGML_CUDA_MAX_BUFFER_MIB`), against VRAM fragmentation
 2. CUDA device buffers laid by the driver's VMM (`GGML_CUDA_VMM_BUFFERS=0` turns it off); prints `easy: CUDA VMM buffers on|off`
 3. the server prints `easy: slot N released, idle`
 4. Gemma 4 tool calls: string enums and typed values held to the schema
-5. a view never starts a new buffer (cuda-chunk-views)
+5. a view never starts a new buffer (cuda-chunk-views; upstream now has half of it)
 6. sm_61: K-quant MMQ scale multiply in fp32
-7. Pascal: IQ mat-vec
-8. to 10. sm_61: flash attention as cuBLAS products for prompt batches (D 512), its scratch, and a rework
+7. to 9. sm_61: flash attention as cuBLAS products for prompt batches (D 512), its scratch, and a rework
 
-easy1 to easy3 also carried CI commits (a trimmed `release.yml`). Those are no longer carried: every
-build now comes from `easy/ci`. The table in each release's notes is the authority for that release.
+Left out since b12651-easy3: the Pascal IQ1/IQ2/IQ3 mat-vec patch. It conflicts with upstream's new
+`MMVQ_PARAMETERS_PASCAL_DP4A` table (the conflict is saved in the keeper's notes as
+`iq-pascal-conflict-b13005.diff`); a re-port needs `test-backend-ops` on a free P40, and no live mind
+uses IQ1 to IQ3. easy1 to easy3 also carried CI commits (a trimmed `release.yml`); every build now
+comes from `easy/ci` instead. The table in each release's notes is the authority for that release.
 
 ## How easy-follow keeps it current
 
@@ -77,8 +79,8 @@ build). Real runs go one at a time; dry runs and push runs never wait for them.
    tested after llama-server is put into each, as shipped. The Linux CUDA archive runs with the CUDA
    toolkit's driver stub, so the CUDA backend loads. No runner has a GPU: the GPU check is Poe's (below).
 4. **Release.** The assets must be exactly the set the catalogue reads. Then `SHA256SUMS`, the tag
-   `<target>-easyK` (the next free K), a push of the tag and of `easy/<target>` (unless that branch
-   exists), the release, and a check that GitHub's per asset digests (which gencatalog pins) equal
+   `<target>-easyK` (K one above every `easy` release and tag on the fork), a push of the tag and of
+   `easy/<target>` (unless that branch exists; the token is needed only for a push), the release, and a check that GitHub's per asset digests (which gencatalog pins) equal
    `SHA256SUMS`. It never publishes over an existing release and never moves a tag. A tag left without
    its release, at the same commit, is finished on the next run.
 5. **easyEngine PR.** `go run ./tools/gencatalog -out catalog/catalog.json -version <current> -repo CharlesMod/llama.cpp -llama-tag <release> -uv-tag <current>`
@@ -94,7 +96,7 @@ A failure in steps 2 to 5 of a real run opens (or comments on) `[easy-follow] <t
 
 | Setting | Meaning |
 |---|---|
-| secret `EASY_KEEPER_TOKEN` | fine grained token, resource owner CharlesMod, repositories llama.cpp and easyEngine: Contents, Workflows, Pull requests and Issues read and write. Workflows because pushing upstream history carries workflow files. Real runs need it; dry runs do not. |
+| secret `EASY_KEEPER_TOKEN` | fine grained token, resource owner CharlesMod, repositories llama.cpp and easyEngine: Contents, Workflows, Pull requests and Issues read and write. Workflows because pushing upstream history carries workflow files. The schedule needs it, a real run needs it to push a tag or branch, and the easyEngine PR is opened only with it. Dry runs and pin checks do not. |
 | default branch `easy/ci` | turns the hourly schedule on |
 | `vars.EASY_FOLLOW` = `off` | stops the schedule, nothing else changed |
 | `vars.EASY_TRACK` | `release` (default) or `build` (every upstream build, ten or more a day) |
@@ -150,12 +152,14 @@ gh workflow run easy-follow.yml -R CharlesMod/llama.cpp --ref easy/ci -f upstrea
 gh workflow run easy-follow.yml -R CharlesMod/llama.cpp --ref easy/ci -f upstream_tag=<base> -f patches_from=easy/<base>-<topic> -f dry_run=false
 ```
 
-The real run publishes `<base>-easy<K+1>`, which is then ours: the next run carries it forward.
+The real run publishes `<base>-easy<K>` (the next K), which is then ours: the next run carries it forward.
 
 ### Cut a release by hand
 
 Run the workflow for real, as above (`-f dry_run=false`, with `upstream_tag` and, if needed,
-`patches_from`). It needs `EASY_KEEPER_TOKEN`. A build made outside the workflow (on Poe, never on
+`patches_from`). It needs `EASY_KEEPER_TOKEN` to push the tag and branch; without it, push them by hand
+at the commit the dry run planned (`git push origin <head>:refs/heads/easy/<target>`, then an annotated
+tag `<release>` at `<head>`), and the real run finishes the release on them. A build made outside the workflow (on Poe, never on
 sprinter) is no release: import it into a frame (next recipe), and the catalogue does not move.
 
 ### Roll a frame's engine forward or back

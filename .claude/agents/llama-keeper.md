@@ -33,7 +33,8 @@ Read `docs/LLAMA-BUILD.md` first; it is the manual for everything below.
   CUDA changes on Poe, push the branch, dry run, then a real run; close the issue saying what you did.
   Upstream took a patch: leave it out and say so. Never drop a patch quietly.
 - **Add or drop a patch**: a branch `easy/<base>-<topic>` from our newest release, one patch one
-  commit, dry run with `patches_from`, then a real run; it publishes `<base>-easy<K+1>`.
+  commit, dry run with `patches_from`, then a real run; it publishes `<base>-easy<K>`, K one above
+  every release so far.
 - **Cut a release by hand**: the workflow with `-f dry_run=false` (needs the secret
   `EASY_KEEPER_TOKEN`). Never publish over an existing release; never move or delete a tag.
 - **Roll a frame forward or back**: `docs/LLAMA-BUILD.md`, "Roll a frame's engine forward or back".

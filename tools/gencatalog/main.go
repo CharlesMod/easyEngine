@@ -470,6 +470,30 @@ func complete(r ghRelease) bool {
 	return true
 }
 
+// releaseByTagURL is the API call that returns one release by its tag.
+func releaseByTagURL(api, repo, tag string) string {
+	return api + "/repos/" + repo + "/releases/tags/" + url.PathEscape(tag)
+}
+
+// withPinned returns rs with the release of tag added when rs (one page of the newest releases)
+// lacks it: llama.cpp publishes many builds a day, so an older pin falls off the page and is
+// fetched by its tag instead. An empty tag leaves rs alone.
+func (c *client) withPinned(repo string, rs []ghRelease, tag string) ([]ghRelease, error) {
+	if tag == "" {
+		return rs, nil
+	}
+	for _, r := range rs {
+		if r.TagName == tag {
+			return rs, nil
+		}
+	}
+	var r ghRelease
+	if err := c.getJSON(releaseByTagURL(c.apiBase(), repo, tag), &r); err != nil {
+		return nil, fmt.Errorf("pinned release %s not found in the newest releases of %s, nor by its tag: %w", tag, repo, err)
+	}
+	return append(append([]ghRelease{}, rs...), r), nil
+}
+
 // selectRelease picks the newest non-prerelease build tag that has every needed asset. When no
 // non-prerelease build tag exists (llama.cpp flags all of its releases as prereleases), it takes
 // the newest complete build tag at least minAge old, which keeps a half-uploaded release out.
@@ -861,6 +885,10 @@ func run(c *client, repo, stockRepo, out, pin, stockTag, uvTag string, minAge ti
 	if err := c.getJSON(releasesURL(c.apiBase(), repo), &rs); err != nil {
 		return err
 	}
+	rs, err := c.withPinned(repo, rs, pin)
+	if err != nil {
+		return err
+	}
 	rel, why, err := selectRelease(rs, time.Now(), minAge, pin)
 	if err != nil {
 		return err
@@ -934,6 +962,9 @@ func (c *client) llamaRungs(repo, stockRepo, stockTag string, rel ghRelease, pat
 		if err := c.getJSON(releasesURL(c.apiBase(), stockRepo), &srs); err != nil {
 			return nil, err
 		}
+	}
+	if srs, err = c.withPinned(stockRepo, srs, stockTag); err != nil {
+		return nil, fmt.Errorf("stock rung: %w", err)
 	}
 	srel, _, err := selectRelease(srs, time.Now(), minAge, stockTag)
 	if err != nil {

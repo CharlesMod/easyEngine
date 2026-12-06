@@ -4,6 +4,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -201,8 +203,58 @@ func TestLlamaRungsErrors(t *testing.T) {
 		t.Error("a patched stock tag accepted")
 	}
 	other := []ghRelease{relSHA("b999", now, fullNames("b999")...)}
+	c = fakeTagServer(t, "a/b", nil)
 	if _, err := c.llamaRungs("a/b", "a/b", "", ok, true, 12651, other, time.Hour); err == nil || !strings.Contains(err.Error(), "stock rung") {
 		t.Errorf("a missing stock release must be an error: %v", err)
+	}
+}
+
+// fakeTagServer serves repo's /releases/tags/<tag> from byTag; any other tag is a 404.
+func fakeTagServer(t *testing.T, repo string, byTag map[string]ghRelease) *client {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if tag, ok := strings.CutPrefix(r.URL.Path, "/repos/"+repo+"/releases/tags/"); ok {
+			if rel, ok := byTag[tag]; ok {
+				json.NewEncoder(w).Encode(rel)
+				return
+			}
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	return &client{http: srv.Client(), api: srv.URL, log: func(string, ...any) {}}
+}
+
+func TestPinnedStockTagOffThePage(t *testing.T) {
+	now := time.Now()
+	ok := relSHA("b12651-easy1", now, forkNames("b12651-easy1", true)...)
+	page := []ghRelease{relSHA("b13000", now, upstreamNames("b13000")...)} // the stock tag fell off the page
+	// served by /releases/tags/<tag>: found
+	c := fakeTagServer(t, "a/b", map[string]ghRelease{"b12651": relSHA("b12651", now, upstreamNames("b12651")...)})
+	rungs, err := c.llamaRungs("a/b", "a/b", "", ok, true, 12651, page, time.Hour)
+	if err != nil || len(rungs) != 2 || rungs[1].Tag != "b12651" {
+		t.Fatalf("%v %+v", err, rungs)
+	}
+	if len(page) != 1 {
+		t.Errorf("the listed page was modified: %d", len(page))
+	}
+	// served by neither: still an error naming the tag
+	c = fakeTagServer(t, "a/b", nil)
+	_, err = c.llamaRungs("a/b", "a/b", "", ok, true, 12651, page, time.Hour)
+	if err == nil || !strings.Contains(err.Error(), "stock rung") || !strings.Contains(err.Error(), "b12651") {
+		t.Fatalf("want a stock rung error naming b12651, got %v", err)
+	}
+	// the -llama-tag pin takes the same path
+	rs, err := fakeTagServer(t, "a/b", map[string]ghRelease{"b12651-easy1": ok}).withPinned("a/b", page, "b12651-easy1")
+	if err != nil || len(rs) != 2 {
+		t.Fatalf("%v %v", err, rs)
+	}
+	if _, err := c.withPinned("a/b", page, "b12651-easy1"); err == nil {
+		t.Error("a pin served by neither accepted")
+	}
+	// no pin: the page is untouched and nothing is fetched
+	if rs, err := (&client{}).withPinned("a/b", page, ""); err != nil || len(rs) != 1 {
+		t.Fatalf("%v %v", err, rs)
 	}
 }
 

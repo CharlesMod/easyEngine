@@ -126,7 +126,8 @@ func (a *API) modelsWithMinds(w http.ResponseWriter, r *http.Request) {
 				}
 				e, _ := json.Marshal(map[string]any{
 					"id": m.Name, "object": "model", "owned_by": "easy-engine",
-					"meta": map[string]any{"phase": m.Phase, "model": m.Model, "cards": m.Cards},
+					"meta": map[string]any{"phase": m.Phase, "model": m.Model, "cards": m.Cards,
+						"ctx_per_slot": m.CtxPerSlot, "ctx_max": m.CtxMax, "ctx_floor": m.CtxFloor},
 				})
 				out = append(out, e)
 			}

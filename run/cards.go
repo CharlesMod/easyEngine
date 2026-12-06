@@ -110,6 +110,18 @@ type FitAsk struct {
 	// margin (max(512, 4% of the card)), for a caller that has measured its shape and packs a card
 	// tighter. 0 keeps the engine's.
 	MarginMiB int `json:"margin_mib,omitempty"`
+
+	// CtxFloor, with Ctx the most, asks the fit for the largest ctx per slot in [CtxFloor, Ctx]
+	// that fits (a mind's ctx_per_slot range, run/mindfill.go); 0 asks Ctx exactly.
+	CtxFloor int `json:"-"`
+	// CreditMiB is card memory held by a process of ours that the shape replaces (a mind being
+	// re-formed): it is not counted as another's.
+	CreditMiB int `json:"-"`
+	// what a mind adds to the footprint (run/mindfill.go): its MTP head's draft context, the draft's
+	// cache types and the -ub it is laid with
+	mtp            bool
+	ub             int
+	draftK, draftV string
 }
 
 // CardFit is the verdict on one set of cards: one card, or several split by layer.
@@ -178,7 +190,11 @@ func (s *Supervisor) footprintFor(model, path, kv string) (fit.Footprint, string
 }
 
 func fitWants(a FitAsk) fit.Wants {
-	return fit.Wants{Slots: a.Slots, MinSlots: a.Slots, CtxMax: a.Ctx, CtxFloor: a.Ctx, KVType: a.KVType, Whole: true, MinTPS: -1}
+	floor := a.Ctx
+	if a.CtxFloor > 0 && a.CtxFloor < a.Ctx {
+		floor = a.CtxFloor
+	}
+	return fit.Wants{Slots: a.Slots, MinSlots: a.Slots, CtxMax: a.Ctx, CtxFloor: floor, KVType: a.KVType, Whole: true, MinTPS: -1}
 }
 
 // Fit is POST /engine/v1/fit.
@@ -201,6 +217,7 @@ func (s *Supervisor) Fit(ctx context.Context, a FitAsk) (FitAnswer, error) {
 	if err != nil {
 		return FitAnswer{}, err
 	}
+	fp = s.mtpSeed(fp, path, a)
 	_, sums, idx, err := s.cardsNow(ctx)
 	if err != nil {
 		return FitAnswer{}, err
@@ -214,6 +231,9 @@ func (s *Supervisor) Fit(ctx context.Context, a FitAsk) (FitAnswer, error) {
 		r := plan.RoomForRun(hw, sum, s.backendNow())
 		if a.MarginMiB > 0 {
 			r.Margin = a.MarginMiB
+		}
+		if a.CreditMiB > 0 {
+			r.Others = max(0, r.Others-a.CreditMiB)
 		}
 		return r, true
 	}

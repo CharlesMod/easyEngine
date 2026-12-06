@@ -259,6 +259,8 @@ func (s *Supervisor) narrowLocked(mr *mindRun) {
 	switch {
 	case mr.ask.Shape != "free":
 		hold = "its shape is fixed"
+	case mr.ask.ranged():
+		hold = "its ctx is a range the engine fits itself"
 	case s.minds.shaping[mr.Name] != nil || mr.autoing:
 		hold = "a laying or re-forming is under way"
 	case slots > 16:
@@ -295,7 +297,7 @@ func (s *Supervisor) narrowLocked(mr *mindRun) {
 func (s *Supervisor) Widen(name string, need int) bool {
 	s.minds.mu.Lock()
 	mr := s.minds.m[name]
-	if mr == nil || mr.ask.Shape != "free" {
+	if mr == nil || mr.ask.Shape != "free" || mr.ask.ranged() {
 		s.minds.mu.Unlock()
 		if mr != nil {
 			s.logf("mind %s: not widened for a call of %d tokens: its shape is fixed", name, need)

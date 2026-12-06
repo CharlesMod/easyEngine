@@ -62,7 +62,8 @@ type roomWatch struct {
 	s     *Supervisor
 	level *host.Level[roomRead]
 	// baseline: the level's first report since arm is still to come (it is not a change)
-	baseline atomic.Bool
+	baseline  atomic.Bool
+	lastTotal atomic.Int64 // what others held at the last held reading (a ranged mind grows when it falls)
 
 	mu        sync.Mutex
 	armed     bool
@@ -119,10 +120,14 @@ func (rw *roomWatch) read() (roomRead, bool) {
 // changed is a held change of the room: the reactor looks at it.
 func (rw *roomWatch) changed(r roomRead) {
 	rw.s.say("room.held", "", map[string]int{"reserve_mib": r.total})
+	prev := rw.lastTotal.Swap(int64(r.total))
 	if rw.baseline.Swap(false) {
 		return // the first reading of an arming is where the room stands, not a move
 	}
 	rw.s.wakeMind(func(c *causes) { c.room = true })
+	if int64(r.total) < prev { // others hold less than they did: room freed, a ranged mind looks to grow
+		rw.s.roomEvent(true)
+	}
 }
 
 // held is the last reading that held, while armed.

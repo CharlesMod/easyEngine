@@ -67,6 +67,7 @@ func mindAsk(e *testkit.Env, name string, turns bool) run.MindAsk {
 	a := run.MindAsk{Name: name, Turns: turns, Sleep: false}
 	a.Path = e.Ctl + "/mine.gguf"
 	a.Ctx, a.Slots, a.Cards = 8192, 1, []int{0}
+	a.MarginMiB = 655 // the engine's own margin on this 16384 MiB card: these tests size the card to it (a mind's default is 128)
 	return a
 }
 

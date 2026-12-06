@@ -206,6 +206,7 @@ func (s *Supervisor) MindHold(name string) (done func()) {
 // attach under way, no attachment open, no re-forming. Calls that come while it stops wait at its
 // door and wake it again.
 func (s *Supervisor) mindRest(name string) {
+	defer s.roomEvent(false) // the mind idle: a ranged one looks to grow
 	s.seats.mu.Lock()
 	seats := 0
 	if ms := s.seats.minds[name]; ms != nil {
@@ -306,6 +307,12 @@ func (s *Supervisor) reformMind(name string, in ShapeAsk, why string, auto bool)
 
 	next := ask
 	next.Slots, next.Ctx, next.Lazy = in.Slots, in.CtxPerSlot, false
+	grow := auto && ask.ranged() // the engine's growth of a ranged mind: it keeps its range and picks the ctx itself
+	if grow {
+		next.Ctx, next.CtxFloor = ask.Ctx, ask.CtxFloor
+	} else {
+		next.CtxFloor = 0 // a shape asked is a ctx asked: the range is let go
+	}
 	if !laid || m.Phase != "ready" { // not running: its next laying takes the shape
 		s.minds.asks[name] = next
 		s.minds.mu.Unlock()
@@ -317,7 +324,7 @@ func (s *Supervisor) reformMind(name string, in ShapeAsk, why string, auto bool)
 	s.minds.mu.Unlock()
 	// the fit before the stop: with the mind still up, the card's free memory plus what the mind
 	// holds there must take the new shape, else it is refused without an outage
-	if ans, ferr := s.Fit(context.Background(), next.FitAsk); ferr == nil {
+	if ans, ferr := s.Fit(context.Background(), next.FitAsk); ferr == nil && !grow {
 		cf := ans.Across
 		if len(ans.Alone) > 0 {
 			cf = &ans.Alone[0]
@@ -410,7 +417,9 @@ func (s *Supervisor) reformMind(name string, in ShapeAsk, why string, auto bool)
 			return out, err
 		}
 	} else {
-		out.Kept = s.keepShape(name, next)
+		if !grow {
+			out.Kept = s.keepShape(name, next)
+		}
 		if !auto { // a shape asked is the one a free mind drifts back to
 			s.minds.mu.Lock()
 			if s.minds.given == nil {
@@ -518,6 +527,9 @@ func (s *Supervisor) keepShape(name string, a MindAsk) string {
 	for _, e := range list {
 		if e["name"] == name {
 			e["slots"], e["ctx_per_slot"], found = a.Slots, a.Ctx, true
+			if a.ranged() {
+				e["ctx_per_slot"] = map[string]int{"max": a.Ctx, "floor": a.CtxFloor}
+			}
 		}
 	}
 	if !found {

@@ -81,6 +81,7 @@ type MindAsk struct {
 // Register names a mind without laying it (serve --minds, lazy).
 func (s *Supervisor) Register(a MindAsk) {
 	a.pre = nil
+	a.settle()
 	s.minds.mu.Lock()
 	defer s.minds.mu.Unlock()
 	if s.minds.asks == nil {
@@ -91,17 +92,22 @@ func (s *Supervisor) Register(a MindAsk) {
 
 // Mind is one mind, as GET /engine/v1/minds says it.
 type Mind struct {
-	Name    string         `json:"name"`
-	Model   string         `json:"model,omitempty"`
-	Path    string         `json:"path"`
-	Cards   []int          `json:"cards"`
-	Shape   fit.CardsShape `json:"shape"`
-	Phase   string         `json:"phase"` // starting | ready | ended
-	Why     string         `json:"why,omitempty"`
-	Pid     int            `json:"pid,omitempty"`
-	Port    int            `json:"port,omitempty"`
-	Started time.Time      `json:"started"`
-	Log     string         `json:"log"`
+	Name  string         `json:"name"`
+	Model string         `json:"model,omitempty"`
+	Path  string         `json:"path"`
+	Cards []int          `json:"cards"`
+	Shape fit.CardsShape `json:"shape"`
+	// CtxPerSlot is the ctx per slot the mind has now (a ranged mind's changes; follow it here);
+	// CtxMax and CtxFloor are its range, where it was given one.
+	CtxPerSlot int       `json:"ctx_per_slot,omitempty"`
+	CtxMax     int       `json:"ctx_max,omitempty"`
+	CtxFloor   int       `json:"ctx_floor,omitempty"`
+	Phase      string    `json:"phase"` // starting | ready | ended
+	Why        string    `json:"why,omitempty"`
+	Pid        int       `json:"pid,omitempty"`
+	Port       int       `json:"port,omitempty"`
+	Started    time.Time `json:"started"`
+	Log        string    `json:"log"`
 	// Sampler is the catalogue model whose sampler profiles the mind takes (its official one at
 	// launch; X-Easy-Sampler on a call picks official, rp or structured); "" when none matches.
 	Sampler string   `json:"sampler,omitempty"`
@@ -171,6 +177,8 @@ type mindRun struct {
 	held     string      // the rule that last held a narrowing back, said once
 	inAir    map[int]int // the guessed prompt tokens of each admitted call
 	measured bool        // a measuring is under way
+	oom      bool        // it ended with an out-of-memory line
+	tried    uint64      // roomSeq+1 of the room a growth last looked at
 	holding  int         // attach and detach calls under way (not calls in the air): a sleeping mind stays up for them
 }
 
@@ -193,7 +201,13 @@ type mindReg struct {
 	seq     int
 	pic     gpusense.Picture // the cards' ids and buses, read once
 	havePic bool
-	given   map[string][2]int // the shape a mind was last given (laid or asked): slots, ctx; a free mind drifts back to it
+	// ceil is, by name, the largest ctx a ranged mind may be laid at after an out-of-memory; lifted when room frees
+	ceil      map[string]int
+	roomSeq   uint64
+	growing   bool
+	growAgain bool
+	noGrow    bool
+	given     map[string][2]int // the shape a mind was last given (laid or asked): slots, ctx; a free mind drifts back to it
 
 	// away: the minds gave way to another program (mindyield.go); nothing
 	// but their coming back lays them until it is false again
@@ -359,6 +373,10 @@ func (s *Supervisor) Minds() []Mind {
 	out := []Mind{}
 	for _, m := range s.minds.m {
 		mm := m.Mind
+		mm.CtxPerSlot = mm.Shape.CtxPerSlot
+		if m.ask.ranged() {
+			mm.CtxMax, mm.CtxFloor = m.ask.Ctx, m.ask.CtxFloor
+		}
 		mm.Held = s.minds.held[mm.Name]
 		out = append(out, mm)
 	}
@@ -371,7 +389,13 @@ func (s *Supervisor) Minds() []Mind {
 			if s.minds.shaping[n] != nil {
 				phase = "laying"
 			}
-			out = append(out, Mind{Name: n, Model: a.Model, Path: a.Path, Cards: a.Cards, Phase: phase, Held: s.minds.held[n]})
+			mm := Mind{Name: n, Model: a.Model, Path: a.Path, Cards: a.Cards, Phase: phase, Held: s.minds.held[n]}
+			if a.ranged() {
+				mm.CtxMax, mm.CtxFloor = a.Ctx, a.CtxFloor
+			} else {
+				mm.CtxPerSlot = a.Ctx
+			}
+			out = append(out, mm)
 		}
 	}
 	s.minds.mu.Unlock()
@@ -410,7 +434,7 @@ func (s *Supervisor) anyServer() string {
 
 // StartMind is POST /engine/v1/minds. It answers once the mind is ready or has ended: the load
 // finishing is the event it waits on, never a clock.
-func (s *Supervisor) StartMind(ctx context.Context, a MindAsk) (Mind, error) {
+func (s *Supervisor) startMind(ctx context.Context, a MindAsk) (Mind, error) {
 	if !mindName.MatchString(a.Name) {
 		return Mind{}, &MindError{Status: 400, Code: "bad_request", Msg: "a mind's name is 1 to 32 of a-z, 0-9 and -"}
 	}
@@ -423,6 +447,7 @@ func (s *Supervisor) StartMind(ctx context.Context, a MindAsk) (Mind, error) {
 		}
 		a = known
 	}
+	a.settle()
 	if len(a.Cards) == 0 {
 		return Mind{}, &MindError{Status: 400, Code: "bad_request", Msg: "name the cards to lay the mind on (cards)"}
 	}
@@ -468,8 +493,17 @@ func (s *Supervisor) StartMind(ctx context.Context, a MindAsk) (Mind, error) {
 		ans = *a.pre
 	} else if a.Turns {
 		var done func()
-		ans, done, err = s.takeTurn(ctx, a)
+		ta := a // a mind of a range takes its turn for its floor; the ctx is picked once it has the room
+		if a.ranged() {
+			ta.Ctx, ta.CtxFloor = a.CtxFloor, 0
+		}
+		ans, done, err = s.takeTurn(ctx, ta)
 		defer done()
+		if err == nil && a.ranged() && fitOf(ans) != nil && fitOf(ans).Fits == "yes" {
+			_, ans, err = s.pickCtx(ctx, a, 0)
+		}
+	} else if a.ranged() {
+		_, ans, err = s.pickCtx(ctx, a, 0)
 	} else {
 		ans, err = s.Fit(ctx, a.FitAsk)
 	}
@@ -635,7 +669,7 @@ func (s *Supervisor) StartMind(ctx context.Context, a MindAsk) (Mind, error) {
 		s.minds.given = map[string][2]int{}
 	}
 	if _, ok := s.minds.given[a.Name]; !ok {
-		s.minds.given[a.Name] = [2]int{a.Slots, a.Ctx}
+		s.minds.given[a.Name] = [2]int{a.Slots, shape.CtxPerSlot}
 	}
 	mr := &mindRun{ask: a, inAir: map[int]int{}, Mind: Mind{Name: a.Name, Model: ans.Model, Path: ans.Path, Cards: append([]int(nil), a.Cards...), Shape: shape,
 		Phase: "starting", Port: port, Started: time.Now(), Log: logPath,
@@ -723,6 +757,11 @@ func (s *Supervisor) StartMind(ctx context.Context, a MindAsk) (Mind, error) {
 		<-proc.Done()
 		quiet.Stop()
 		sink.Close()
+		oom, _ := ParseOOM(proc.Tail())
+		s.minds.mu.Lock()
+		wasReady := mr.Phase == "ready"
+		mr.oom = oom
+		s.minds.mu.Unlock()
 		settle("ended", "the server ended while loading: "+lastLine(proc.Tail()))
 		s.minds.mu.Lock()
 		still := s.minds.m[mr.Name] == mr
@@ -733,6 +772,13 @@ func (s *Supervisor) StartMind(ctx context.Context, a MindAsk) (Mind, error) {
 		s.minds.mu.Unlock()
 		if still { // a mind stopped by StopMind is already said gone
 			s.say("minds", m.Name, m)
+		}
+		if still && wasReady && oom && a.ranged() && m.Shape.CtxPerSlot-ctxStep >= a.CtxFloor {
+			// out of memory on a request, after it was up: laid once more a step under, in the
+			// ceiling its failure sets (each such failure lowers it, so this ends at the floor)
+			s.capCtx(m.Name, m.Shape.CtxPerSlot-ctxStep)
+			s.logf("mind %s: ran out of memory at %d per slot after it was up; laying it a step down", m.Name, m.Shape.CtxPerSlot)
+			go s.StartMind(context.Background(), MindAsk{Name: m.Name})
 		}
 	}()
 	select {
@@ -748,6 +794,7 @@ func (s *Supervisor) StartMind(ctx context.Context, a MindAsk) (Mind, error) {
 			gpu = ad.Name
 		}
 		if seed, _, _, err := s.footprintFor(a.Model, a.Path, ans.KVType); err == nil {
+			seed = s.mtpSeed(seed, ans.Path, a.FitAsk)
 			s.minds.mu.Lock()
 			mr.seed, mr.gpu = seed, gpu
 			s.minds.mu.Unlock()
@@ -780,11 +827,15 @@ func (s *Supervisor) StopMind(name string) error {
 	s.endSeats(name)
 	s.sayGone("minds", name)
 	s.sayGone("health", name)
+	s.roomEvent(true) // its memory is free: a ranged mind looks to grow
 	return nil
 }
 
 // stopMinds stops every mind, keeping each one's cache, as the engine ends.
 func (s *Supervisor) stopMinds() {
+	s.minds.mu.Lock()
+	s.minds.noGrow = true
+	s.minds.mu.Unlock()
 	for _, m := range s.Minds() {
 		s.StopMind(m.Name)
 	}

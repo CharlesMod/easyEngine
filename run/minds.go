@@ -39,7 +39,9 @@ type MindAsk struct {
 	// draft-mtp on a file with no MTP head (<arch>.nextn_predict_layers) is left out, and said.
 	Spec []string `json:"spec,omitempty"`
 	// NUMA binds the server's threads and memory to the first card's own NUMA node (numactl),
-	// where the machine has more than one node and numactl is installed.
+	// where the machine has more than one node. Without numactl the server is held to the card's
+	// local processors (sysfs local_cpulist) by taskset, else by sched_setaffinity; memory is then
+	// not bound (run/numapin.go).
 	NUMA bool `json:"numa,omitempty"`
 	// Threads is the server's -t; 0 leaves llama-server's own.
 	Threads int `json:"threads,omitempty"`
@@ -586,16 +588,16 @@ func (s *Supervisor) StartMind(ctx context.Context, a MindAsk) (Mind, error) {
 	}
 	args = append(args, a.Args...)
 	launchBin, numaNode := bin, -1
+	var pin numaPin
 	if a.NUMA {
 		if ad, ok := adapterOf(pic.Adapters, a.Cards[0]); ok {
 			if n, ok := numaNodeOf(ad.PCI); ok {
-				if nb, err := exec.LookPath("numactl"); err == nil {
-					numaNode = n
-					args = append([]string{fmt.Sprintf("--cpunodebind=%d", n), fmt.Sprintf("--membind=%d", n), bin}, args...)
-					launchBin = nb
-				} else {
-					notes = append(notes, "numa asked, but numactl is not installed")
+				pin = planNUMAPin(bin, args, n, localCPUsOf(ad.PCI), exec.LookPath)
+				launchBin, args, numaNode = pin.Bin, pin.Args, pin.Node
+				if pin.How != "numactl" { // numactl's binding is the known way; any other is said
+					notes = append(notes, pin.Note)
 				}
+				s.logf("mind %s: %s", a.Name, pin.Note)
 			}
 		}
 	}
@@ -691,7 +693,17 @@ func (s *Supervisor) StartMind(ctx context.Context, a MindAsk) (Mind, error) {
 	} else {
 		s.logf("mind %s: CUDA_VISIBLE_DEVICES=%s %s %s", a.Name, strings.Join(uuids, ","), launchBin, strings.Join(args, " "))
 	}
-	proc, err := s.cfg.Group.Launch(lifecycle.Spec{Name: "llama-server", Path: launchBin, Args: args, Dir: filepath.Dir(bin), Env: llamaEnv(bin, env), Log: sink})
+	lspec := lifecycle.Spec{Name: "llama-server", Path: launchBin, Args: args, Dir: filepath.Dir(bin), Env: llamaEnv(bin, env), Log: sink}
+	var proc *lifecycle.Proc
+	if pin.How == "affinity" {
+		pinned, lerr := withAffinity(pin.CPUs, func() (e error) { proc, e = s.cfg.Group.Launch(lspec); return e })
+		err = lerr
+		if !pinned {
+			s.logf("mind %s: numa: sched_setaffinity to %s failed; the server runs unpinned", a.Name, pin.CPUs)
+		}
+	} else {
+		proc, err = s.cfg.Group.Launch(lspec)
+	}
 	mark("launch")
 	if err != nil {
 		quiet.Stop()

@@ -2273,6 +2273,12 @@ machine or with the owner's key (a paired token is refused, `scope.go`) may:
   (the server's own routes: `/minds/a/v1/chat/completions`). `GET /engine/v1/minds` lists them;
   `DELETE /engine/v1/minds/<name>` stops one. The fact `minds` (keyed by name) says each change.
   A mind uses the installed llama.cpp build, else any build unpacked under `backends/`.
+  `numa: true` holds the server to its first card's NUMA node on a machine with more than one:
+  `numactl --cpunodebind=N --membind=N` (threads and memory) when numactl is installed; without it,
+  to the card's own processors (`/sys/bus/pci/devices/<pci>/local_cpulist`) by `taskset -c`, else
+  by the engine itself (`sched_setaffinity` on the launching thread, inherited by the server). The
+  latter two do not bind memory (the kernel lays it near the pinned threads that first touch it);
+  the engine log and the mind's notes say which was used (`numa: ...`), and `numa_node` the node.
   `serve --minds FILE` lays a JSON list of such asks once the engine listens (a service that
   should come up with its models), one after another; one that cannot be laid is noted in status
   errors and the rest go on.

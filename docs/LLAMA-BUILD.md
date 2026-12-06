@@ -23,7 +23,8 @@ This page says how that build is kept current and how to mend it. Its owner is t
 
 ## The patch set
 
-As carried on upstream b13005 (`easy/b13005`, release `b13005-easy4`, 2026-12-06), nine source patches:
+As carried on upstream b13005 (`easy/b13005`, 2026-12-06; easy-follow names its release `b13005-easy4`),
+nine source patches:
 
 1. one CUDA buffer is at most 256 MiB (`GGML_CUDA_MAX_BUFFER_MIB`), against VRAM fragmentation
 2. CUDA device buffers laid by the driver's VMM (`GGML_CUDA_VMM_BUFFERS=0` turns it off); prints `easy: CUDA VMM buffers on|off`

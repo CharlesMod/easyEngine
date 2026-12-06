@@ -104,8 +104,9 @@ func (a *API) dispatchMind(w http.ResponseWriter, r *http.Request) bool {
 }
 
 // modelsWithMinds answers GET /v1/models: the engine's own answer, plus one entry a mind. The
-// engine's reply is passed on untouched when it has no minds, is not 200 JSON with a "data" list,
-// or the caller may not reach /minds.
+// engine's reply is passed on untouched when it has no minds
+// or the caller may not reach /minds. When minds exist but the own answer is not that (a minds-only
+// engine answers 503), the minds alone are answered as a 200 list.
 func (a *API) modelsWithMinds(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet || !mindCaller(r) {
 		a.proxy(w, r)
@@ -116,13 +117,8 @@ func (a *API) modelsWithMinds(w http.ResponseWriter, r *http.Request) {
 		a.proxy(w, r)
 		return
 	}
-	rec := httptest.NewRecorder()
-	a.proxy(rec, r)
-	res := rec.Result()
-	body := rec.Body.Bytes()
-	var doc map[string]json.RawMessage
-	var data []json.RawMessage
-	if res.StatusCode == 200 && json.Unmarshal(body, &doc) == nil && json.Unmarshal(doc["data"], &data) == nil {
+	entries := func() []json.RawMessage {
+		var out []json.RawMessage
 		for _, ready := range []bool{true, false} {
 			for _, m := range minds {
 				if (m.Phase == "ready") != ready {
@@ -132,14 +128,30 @@ func (a *API) modelsWithMinds(w http.ResponseWriter, r *http.Request) {
 					"id": m.Name, "object": "model", "owned_by": "easy-engine",
 					"meta": map[string]any{"phase": m.Phase, "model": m.Model, "cards": m.Cards},
 				})
-				data = append(data, e)
+				out = append(out, e)
 			}
 		}
-		doc["data"], _ = json.Marshal(data)
+		return out
+	}
+	rec := httptest.NewRecorder()
+	a.proxy(rec, r)
+	res := rec.Result()
+	body := rec.Body.Bytes()
+	var doc map[string]json.RawMessage
+	var data []json.RawMessage
+	if res.StatusCode == 200 && json.Unmarshal(body, &doc) == nil && json.Unmarshal(doc["data"], &data) == nil {
+		doc["data"], _ = json.Marshal(append(data, entries()...))
 		if nb, err := json.Marshal(doc); err == nil {
 			body = nb
 			res.Header.Del("Content-Length")
 		}
+	} else {
+		// No own model (a minds-only engine answers 503): the minds are the list.
+		nb, _ := json.Marshal(map[string]any{"object": "list", "data": entries()})
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(200)
+		w.Write(nb)
+		return
 	}
 	for k, v := range res.Header {
 		w.Header()[k] = v

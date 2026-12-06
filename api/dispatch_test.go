@@ -157,3 +157,33 @@ func TestModelsListsMinds(t *testing.T) {
 		t.Errorf("no content type")
 	}
 }
+
+func TestModelsMindsOnly(t *testing.T) {
+	testkit.SkipWindows(t)
+	e := testkit.New(t)
+	s, srv := serve(t, e, e.Config())
+	if c, body, _ := do(t, "GET", srv.URL+"/v1/models", "", nil); c == 200 {
+		t.Fatalf("want a non-200 with no own model and no minds: %d %s", c, body)
+	}
+	s.AdoptMind(run.Mind{Name: "asleep", Model: "m2", Phase: "stopped", Cards: []int{0}}, true)
+	s.AdoptMind(run.Mind{Name: "scribe", Model: "m1", Phase: "ready", Port: 1, Cards: []int{1}}, false)
+	for _, path := range []string{"/v1/models", "/models"} {
+		c, body, h := do(t, "GET", srv.URL+path, "", nil)
+		if c != 200 {
+			t.Fatalf("%s: %d %s", path, c, body)
+		}
+		var d struct {
+			Object string           `json:"object"`
+			Data   []map[string]any `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(body), &d); err != nil || d.Object != "list" || len(d.Data) != 2 {
+			t.Fatalf("%s: %v %s", path, err, body)
+		}
+		if d.Data[0]["id"] != "scribe" || d.Data[1]["id"] != "asleep" || d.Data[0]["object"] != "model" || d.Data[0]["owned_by"] != "easy-engine" {
+			t.Errorf("entries: %v", d.Data)
+		}
+		if h.Get("Content-Type") == "" {
+			t.Errorf("no content type")
+		}
+	}
+}

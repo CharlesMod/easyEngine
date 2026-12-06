@@ -23,9 +23,12 @@ const (
 	mindMarginMiB = 128
 	// ctxStep is the step a ranged mind's ctx moves by.
 	ctxStep = 4096
+	// defaultAutoSlotsMax is the default upper parallelism bound when "slots": "auto".
+	defaultAutoSlotsMax = 8
 )
 
-// UnmarshalJSON reads ctx_per_slot as an int or as {"max", "floor"}.
+// UnmarshalJSON reads ctx_per_slot as an int or {"max", "floor"}, and slots as an int,
+// "auto" (1..defaultAutoSlotsMax), or {"floor", "max"}.
 func (a *MindAsk) UnmarshalJSON(b []byte) error {
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(b, &raw); err != nil {
@@ -45,6 +48,41 @@ func (a *MindAsk) UnmarshalJSON(b []byte) error {
 		}
 		raw["ctx_per_slot"] = json.RawMessage(strconv.Itoa(r.Max))
 		floor = r.Floor
+	}
+	slotsMax := 0
+	if sl := bytes.TrimSpace(raw["slots"]); len(sl) > 0 {
+		switch sl[0] {
+		case '"':
+			var mode string
+			if err := json.Unmarshal(sl, &mode); err != nil {
+				return fmt.Errorf("slots: %w", err)
+			}
+			if mode != "auto" {
+				return fmt.Errorf("slots: expected int, \"auto\", or {\"floor\": F, \"max\": M}; got %q", mode)
+			}
+			raw["slots"] = json.RawMessage("1")
+			slotsMax = defaultAutoSlotsMax
+		case '{':
+			var r struct {
+				Floor int `json:"floor"`
+				Max   int `json:"max"`
+			}
+			if err := json.Unmarshal(sl, &r); err != nil {
+				return fmt.Errorf("slots: %w", err)
+			}
+			if r.Floor == 0 {
+				r.Floor = 1
+			}
+			if r.Floor < 1 || r.Max < r.Floor {
+				return fmt.Errorf("slots: a range is {\"floor\": F, \"max\": M} with 1 <= floor <= max")
+			}
+			raw["slots"] = json.RawMessage(strconv.Itoa(r.Floor))
+			if r.Max > r.Floor {
+				slotsMax = r.Max
+			}
+		}
+	}
+	if floor > 0 || slotsMax > 0 {
 		b, _ = json.Marshal(raw)
 	}
 	type plain MindAsk // no methods: no recursion
@@ -56,12 +94,22 @@ func (a *MindAsk) UnmarshalJSON(b []byte) error {
 	if floor < a.Ctx {
 		a.CtxFloor = floor
 	}
+	a.SlotsMax = slotsMax
 	a.settle()
 	return nil
 }
 
 // ranged reports whether the ask gives a range of ctx.
 func (a MindAsk) ranged() bool { return a.CtxFloor > 0 && a.CtxFloor < a.Ctx }
+
+// autoSlots reports whether the ask allows auto-scaling parallelism above its floor slots.
+func (a MindAsk) autoSlots() bool {
+	base := max(1, a.Slots)
+	return a.SlotsMax > base
+}
+
+// autoFill reports whether the mind auto-sizes ctx_per_slot, slots, or both.
+func (a MindAsk) autoFill() bool { return a.ranged() || a.autoSlots() }
 
 // settle fills what a mind's fit is asked beside its shape: the margin a mind keeps (128 MiB
 // unless margin_mib), and what its speculation adds to the footprint. It is idempotent.
@@ -182,9 +230,77 @@ func (s *Supervisor) logPick(a MindAsk, ctx, hi int, cf *CardFit) {
 		a.Name, ctx, a.CtxFloor, hi, need, cf.Basis, cf.FreeMiB, cf.Source)
 }
 
-// StartMind is POST /engine/v1/minds. For a mind of a ctx range whose laying ran out of memory
-// (the server ended loading with an out-of-memory line) it lays the mind once more, one step under
-// the ctx that failed; it never tries again after that.
+// pickShape fills the card(s) in two stages:
+//  1. Maximize ctx_per_slot in [floor, max] at the base slot count (default 1).
+//  2. If ctx_per_slot reached its ceiling and autoSlots() is enabled, turn up parallelism
+//     (slots up to SlotsMax, clamped by any OOM slot ceiling) while VRAM remains.
+func (s *Supervisor) pickShape(ctx context.Context, a MindAsk, credit int) (int, int, FitAnswer, error) {
+	baseSlots := max(1, a.Slots)
+	base := a
+	base.Slots = baseSlots
+	var bestCtx int
+	var ans FitAnswer
+	var err error
+	if base.ranged() {
+		bestCtx, ans, err = s.pickCtx(ctx, base, credit)
+	} else {
+		q := base.FitAsk
+		q.Slots, q.CreditMiB = baseSlots, credit
+		ans, err = s.Fit(ctx, q)
+		bestCtx = base.Ctx
+		if cf := fitOf(ans); cf != nil && cf.Fits == "yes" && cf.Shape != nil && cf.Shape.CtxPerSlot > 0 {
+			bestCtx = cf.Shape.CtxPerSlot
+		}
+	}
+	if err != nil {
+		return baseSlots, 0, ans, err
+	}
+	cf := fitOf(ans)
+	if cf == nil || cf.Fits != "yes" || !a.autoSlots() {
+		return baseSlots, bestCtx, ans, nil
+	}
+	// Only turn up parallelism once the single (or floor) slot reached its max ctx.
+	hi := a.Ctx
+	s.minds.mu.Lock()
+	if c := s.minds.ceil[a.Name]; c > 0 && c < hi {
+		hi = max(c, a.CtxFloor)
+	}
+	slotMax := a.SlotsMax
+	if sc := s.minds.slotCeil[a.Name]; sc > 0 && sc < slotMax {
+		slotMax = max(sc, baseSlots)
+	}
+	s.minds.mu.Unlock()
+	if bestCtx < hi || slotMax <= baseSlots {
+		return baseSlots, bestCtx, ans, nil
+	}
+	bestSlots := baseSlots
+	bestAns := ans
+	for n := baseSlots + 1; n <= slotMax; n++ {
+		q := a.FitAsk
+		q.Slots, q.Ctx, q.CtxFloor, q.CreditMiB = n, bestCtx, 0, credit
+		cand, ferr := s.Fit(ctx, q)
+		if ferr != nil {
+			break
+		}
+		ccf := fitOf(cand)
+		if ccf == nil || ccf.Fits != "yes" {
+			break
+		}
+		bestSlots = n
+		bestAns = cand
+	}
+	if bestSlots > baseSlots {
+		if bcf := fitOf(bestAns); bcf != nil && bcf.Shape != nil {
+			s.logf("mind %s: auto-fill picked %d x %d (slots [%d, %d]): needs %d MiB (%s) of %d MiB free; %s",
+				a.Name, bestSlots, bestCtx, baseSlots, slotMax, bcf.Shape.VRAMMiB, bcf.Basis, bcf.FreeMiB, bcf.Source)
+		}
+	}
+	return bestSlots, bestCtx, bestAns, nil
+}
+
+// StartMind is POST /engine/v1/minds. For an auto-fill mind whose laying ran out of memory
+// (the server ended loading with an out-of-memory line) it caps slots (if above floor) or steps
+// ctx down once and retries; it never tries again after that.
 func (s *Supervisor) StartMind(ctx context.Context, a MindAsk) (Mind, error) {
 	m, err := s.startMind(ctx, a)
 	if err != nil || m.Phase != "ended" {
@@ -195,7 +311,16 @@ func (s *Supervisor) StartMind(ctx context.Context, a MindAsk) (Mind, error) {
 	ask := s.minds.asks[m.Name]
 	oom := mr != nil && mr.oom
 	s.minds.mu.Unlock()
-	if !oom || !ask.ranged() || m.Shape.CtxPerSlot-ctxStep < ask.CtxFloor {
+	if !oom || !ask.autoFill() {
+		return m, nil
+	}
+	baseSlots := max(1, ask.Slots)
+	if ask.autoSlots() && m.Shape.Slots > baseSlots {
+		s.capSlots(m.Name, m.Shape.Slots-1)
+		s.logf("mind %s: ran out of memory at %d x %d; laid once more at %d slots", m.Name, m.Shape.Slots, m.Shape.CtxPerSlot, m.Shape.Slots-1)
+		return s.startMind(ctx, ask)
+	}
+	if !ask.ranged() || m.Shape.CtxPerSlot-ctxStep < ask.CtxFloor {
 		return m, nil
 	}
 	s.capCtx(m.Name, m.Shape.CtxPerSlot-ctxStep)
@@ -213,13 +338,24 @@ func (s *Supervisor) capCtx(name string, ceil int) {
 	s.minds.mu.Unlock()
 }
 
+// capSlots keeps a ceiling on an auto-slots mind's parallelism after an OOM.
+func (s *Supervisor) capSlots(name string, ceil int) {
+	s.minds.mu.Lock()
+	if s.minds.slotCeil == nil {
+		s.minds.slotCeil = map[string]int{}
+	}
+	s.minds.slotCeil[name] = ceil
+	s.minds.mu.Unlock()
+}
+
 // roomEvent is room freed (another mind slept or stopped, a game or another process ended): the
-// ceilings a failure set are lifted, and the ranged minds are looked at to grow. freed false is
+// ceilings a failure set are lifted, and the auto-fill minds are looked at to grow. freed false is
 // the mind idle: the ceilings stay.
 func (s *Supervisor) roomEvent(freed bool) {
 	s.minds.mu.Lock()
 	if freed {
 		s.minds.ceil = nil
+		s.minds.slotCeil = nil
 		s.minds.roomSeq++
 	}
 	if s.minds.noGrow {
@@ -259,7 +395,13 @@ func (s *Supervisor) growMinds() {
 		if c := s.minds.ceil[n]; c > 0 && c < hi {
 			hi = c
 		}
-		if m.Phase == "ready" && m.ask.ranged() && m.Shape.CtxPerSlot+ctxStep <= hi && len(m.Cards) == 1 &&
+		slotHi := m.ask.SlotsMax
+		if sc := s.minds.slotCeil[n]; sc > 0 && sc < slotHi {
+			slotHi = sc
+		}
+		canGrowCtx := m.ask.ranged() && m.Shape.CtxPerSlot+ctxStep <= hi
+		canGrowSlots := m.ask.autoSlots() && m.Shape.Slots < slotHi
+		if m.Phase == "ready" && (canGrowCtx || canGrowSlots) && len(m.Cards) == 1 &&
 			m.InFlight == 0 && m.holding == 0 && len(m.queue) == 0 && !m.autoing && s.minds.shaping[n] == nil &&
 			!m.triedOnce(s.minds.roomSeq) {
 			names = append(names, n)
@@ -286,19 +428,26 @@ func (s *Supervisor) growMind(name string) {
 		s.minds.mu.Unlock()
 		return
 	}
-	ask, cur, pid, seq := m.ask, m.Shape.CtxPerSlot, m.Pid, s.minds.roomSeq
+	ask, curSlots, curCtx, pid, seq := m.ask, m.Shape.Slots, m.Shape.CtxPerSlot, m.Pid, s.minds.roomSeq
 	m.tried = seq + 1
 	s.minds.mu.Unlock()
 	held, _ := s.cfg.Measure(context.Background(), pid)
-	target, _, err := s.pickCtx(context.Background(), ask, held)
-	if err != nil || target < cur+ctxStep {
+	targetSlots, targetCtx, _, err := s.pickShape(context.Background(), ask, held)
+	if err != nil {
 		return
 	}
-	why := fmt.Sprintf("room freed: ctx %d -> %d (of up to %d)", cur, target, ask.Ctx)
+	if targetSlots <= curSlots && targetCtx < curCtx+ctxStep {
+		return
+	}
+	why := fmt.Sprintf("room freed: %d x %d -> %d x %d", curSlots, curCtx, targetSlots, targetCtx)
 	s.logf("mind %s: the engine grows it: %s", name, why)
-	r, err := s.reformMind(name, ShapeAsk{Slots: ask.Slots, CtxPerSlot: target}, why, true)
+	r, err := s.reformMind(name, ShapeAsk{Slots: targetSlots, CtxPerSlot: targetCtx}, why, true)
 	if err == nil && r.PutBack {
-		s.capCtx(name, target-ctxStep)
+		if targetSlots > curSlots {
+			s.capSlots(name, targetSlots-1)
+		} else {
+			s.capCtx(name, targetCtx-ctxStep)
+		}
 	}
 }
 

@@ -75,6 +75,10 @@ type MindAsk struct {
 	// turn. Off, the mind is never put to sleep for another, and is laid or refused as ever.
 	Turns bool `json:"turns,omitempty"`
 
+	// SlotsMax is set when "slots" is "auto" or {"floor", "max"}: once a single (or floor) slot
+	// reaches its max ctx, auto-fill turns up parallelism up to SlotsMax while VRAM remains.
+	SlotsMax int `json:"-"`
+
 	pre *FitAnswer // a re-forming's fit, asked before the stop: not asked again
 }
 
@@ -201,8 +205,9 @@ type mindReg struct {
 	seq     int
 	pic     gpusense.Picture // the cards' ids and buses, read once
 	havePic bool
-	// ceil is, by name, the largest ctx a ranged mind may be laid at after an out-of-memory; lifted when room frees
+	// ceil / slotCeil: largest ctx / slots an auto-fill mind may be laid at after an OOM; lifted when room frees
 	ceil      map[string]int
+	slotCeil  map[string]int
 	roomSeq   uint64
 	growing   bool
 	growAgain bool
@@ -493,17 +498,17 @@ func (s *Supervisor) startMind(ctx context.Context, a MindAsk) (Mind, error) {
 		ans = *a.pre
 	} else if a.Turns {
 		var done func()
-		ta := a // a mind of a range takes its turn for its floor; the ctx is picked once it has the room
+		ta := a // an auto-fill mind takes its turn for its floor; the shape is picked once it has the room
 		if a.ranged() {
 			ta.Ctx, ta.CtxFloor = a.CtxFloor, 0
 		}
 		ans, done, err = s.takeTurn(ctx, ta)
 		defer done()
-		if err == nil && a.ranged() && fitOf(ans) != nil && fitOf(ans).Fits == "yes" {
-			_, ans, err = s.pickCtx(ctx, a, 0)
+		if err == nil && a.autoFill() && fitOf(ans) != nil && fitOf(ans).Fits == "yes" {
+			_, _, ans, err = s.pickShape(ctx, a, 0)
 		}
-	} else if a.ranged() {
-		_, ans, err = s.pickCtx(ctx, a, 0)
+	} else if a.autoFill() {
+		_, _, ans, err = s.pickShape(ctx, a, 0)
 	} else {
 		ans, err = s.Fit(ctx, a.FitAsk)
 	}

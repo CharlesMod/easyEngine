@@ -307,11 +307,12 @@ func (s *Supervisor) reformMind(name string, in ShapeAsk, why string, auto bool)
 
 	next := ask
 	next.Slots, next.Ctx, next.Lazy = in.Slots, in.CtxPerSlot, false
-	grow := auto && ask.ranged() // the engine's growth of a ranged mind: it keeps its range and picks the ctx itself
+	grow := auto && ask.autoFill() // the engine's growth of an auto-fill mind: keeps its ctx/slot ranges and picks the shape itself
 	if grow {
-		next.Ctx, next.CtxFloor = ask.Ctx, ask.CtxFloor
+		next.Slots, next.SlotsMax, next.Ctx, next.CtxFloor = ask.Slots, ask.SlotsMax, ask.Ctx, ask.CtxFloor
 	} else {
-		next.CtxFloor = 0 // a shape asked is a ctx asked: the range is let go
+		next.CtxFloor = 0 // a shape asked explicitly lets go of auto-fill ranges
+		next.SlotsMax = 0
 	}
 	if !laid || m.Phase != "ready" { // not running: its next laying takes the shape
 		s.minds.asks[name] = next

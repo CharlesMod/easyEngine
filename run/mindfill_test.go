@@ -67,6 +67,52 @@ func TestRangeParse(t *testing.T) {
 	}
 }
 
+func TestAutoSlotsParseAndFill(t *testing.T) {
+	var a run.MindAsk
+	if err := json.Unmarshal([]byte(`{"name":"b","path":"/x.gguf","cards":[0],"slots":"auto","ctx_per_slot":{"max":131072,"floor":65536}}`), &a); err != nil {
+		t.Fatal(err)
+	}
+	if a.Slots != 1 || a.SlotsMax != 8 || a.Ctx != 131072 || a.CtxFloor != 65536 {
+		t.Fatalf("auto slots parse: %+v", a)
+	}
+	var b run.MindAsk
+	if err := json.Unmarshal([]byte(`{"name":"b","slots":{"floor":2,"max":6},"ctx_per_slot":65536}`), &b); err != nil {
+		t.Fatal(err)
+	}
+	if b.Slots != 2 || b.SlotsMax != 6 {
+		t.Fatalf("ranged slots parse: %+v", b)
+	}
+	if err := json.Unmarshal([]byte(`{"name":"b","slots":"bogus"}`), &b); err == nil {
+		t.Fatal("invalid slots string was accepted")
+	}
+
+	// Generous room: 1 slot hits max ctx (32768) easily and VRAM remains -> auto-fill turns up slots!
+	e, s := turnsEnvPer(t, "", "0.00119")
+	gen := rangedAsk(e, "small", 32768, 8192)
+	gen.Slots = 1
+	gen.SlotsMax = 6
+	m, err := s.StartMind(context.Background(), gen)
+	if err != nil || m.Phase != "ready" {
+		t.Fatalf("generous start: %v %+v", err, m)
+	}
+	if m.Shape.CtxPerSlot != 32768 || m.Shape.Slots < 2 {
+		t.Fatalf("expected max ctx 32768 and slots >= 2 when room remains, got %d x %d", m.Shape.Slots, m.Shape.CtxPerSlot)
+	}
+	_ = s.StopMind("small")
+
+	// Tight room (ctx max huge): 1 slot fills the card below max -> keeps slots=1 and maximizes ctx.
+	tight := rangedAsk(e, "big", fakeMax, 8192)
+	tight.Slots = 1
+	tight.SlotsMax = 6
+	m2, err := s.StartMind(context.Background(), tight)
+	if err != nil || m2.Phase != "ready" {
+		t.Fatalf("tight start: %v %+v", err, m2)
+	}
+	if m2.Shape.Slots != 1 || m2.Shape.CtxPerSlot <= 8192 {
+		t.Fatalf("expected slots=1 and maximized ctx on tight card, got %d x %d", m2.Shape.Slots, m2.Shape.CtxPerSlot)
+	}
+}
+
 func TestRangePicksLargestThatFits(t *testing.T) {
 	e, s := turnsEnvPer(t, "", "0.00119")
 	a := rangedAsk(e, "r", fakeMax, 8192)

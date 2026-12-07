@@ -299,33 +299,35 @@ func (s *Supervisor) pickShape(ctx context.Context, a MindAsk, credit int) (int,
 }
 
 // StartMind is POST /engine/v1/minds. For an auto-fill mind whose laying ran out of memory
-// (the server ended loading with an out-of-memory line) it caps slots (if above floor) or steps
-// ctx down once and retries; it never tries again after that.
+// (the server ended loading with an out-of-memory line):
+//   - when auto-slots scaled above its floor, step slotCeil down until it fits or reaches baseSlots;
+//   - otherwise, for a ctx range, step ctx down once and retry; never try again after that.
 func (s *Supervisor) StartMind(ctx context.Context, a MindAsk) (Mind, error) {
 	m, err := s.startMind(ctx, a)
-	if err != nil || m.Phase != "ended" {
-		return m, err
-	}
-	s.minds.mu.Lock()
-	mr := s.minds.m[m.Name]
-	ask := s.minds.asks[m.Name]
-	oom := mr != nil && mr.oom
-	s.minds.mu.Unlock()
-	if !oom || !ask.autoFill() {
-		return m, nil
-	}
-	baseSlots := max(1, ask.Slots)
-	if ask.autoSlots() && m.Shape.Slots > baseSlots {
-		s.capSlots(m.Name, m.Shape.Slots-1)
-		s.logf("mind %s: ran out of memory at %d x %d; laid once more at %d slots", m.Name, m.Shape.Slots, m.Shape.CtxPerSlot, m.Shape.Slots-1)
+	for err == nil && m.Phase == "ended" {
+		s.minds.mu.Lock()
+		mr := s.minds.m[m.Name]
+		ask := s.minds.asks[m.Name]
+		oom := mr != nil && mr.oom
+		s.minds.mu.Unlock()
+		if !oom || !ask.autoFill() {
+			return m, nil
+		}
+		baseSlots := max(1, ask.Slots)
+		if ask.autoSlots() && m.Shape.Slots > baseSlots {
+			s.capSlots(m.Name, m.Shape.Slots-1)
+			s.logf("mind %s: ran out of memory at %d x %d; trying %d slots", m.Name, m.Shape.Slots, m.Shape.CtxPerSlot, m.Shape.Slots-1)
+			m, err = s.startMind(ctx, ask)
+			continue
+		}
+		if !ask.ranged() || m.Shape.CtxPerSlot-ctxStep < ask.CtxFloor {
+			return m, nil
+		}
+		s.capCtx(m.Name, m.Shape.CtxPerSlot-ctxStep)
+		s.logf("mind %s: ran out of memory at %d per slot; laid once more at the next step down", m.Name, m.Shape.CtxPerSlot)
 		return s.startMind(ctx, ask)
 	}
-	if !ask.ranged() || m.Shape.CtxPerSlot-ctxStep < ask.CtxFloor {
-		return m, nil
-	}
-	s.capCtx(m.Name, m.Shape.CtxPerSlot-ctxStep)
-	s.logf("mind %s: ran out of memory at %d per slot; laid once more at the next step down", m.Name, m.Shape.CtxPerSlot)
-	return s.startMind(ctx, ask)
+	return m, err
 }
 
 // capCtx keeps a ceiling on a ranged mind's ctx: the largest the card was seen to hold.

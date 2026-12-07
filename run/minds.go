@@ -778,7 +778,11 @@ func (s *Supervisor) startMind(ctx context.Context, a MindAsk) (Mind, error) {
 		if still { // a mind stopped by StopMind is already said gone
 			s.say("minds", m.Name, m)
 		}
-		if still && wasReady && oom && a.ranged() && m.Shape.CtxPerSlot-ctxStep >= a.CtxFloor {
+		if still && wasReady && oom && a.autoSlots() && m.Shape.Slots > max(1, a.Slots) {
+			s.capSlots(m.Name, m.Shape.Slots-1)
+			s.logf("mind %s: ran out of memory at %d x %d after it was up; laying it at %d slots", m.Name, m.Shape.Slots, m.Shape.CtxPerSlot, m.Shape.Slots-1)
+			go s.StartMind(context.Background(), MindAsk{Name: m.Name})
+		} else if still && wasReady && oom && a.ranged() && m.Shape.CtxPerSlot-ctxStep >= a.CtxFloor {
 			// out of memory on a request, after it was up: laid once more a step under, in the
 			// ceiling its failure sets (each such failure lowers it, so this ends at the floor)
 			s.capCtx(m.Name, m.Shape.CtxPerSlot-ctxStep)

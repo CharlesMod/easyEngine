@@ -113,6 +113,35 @@ func TestAutoSlotsParseAndFill(t *testing.T) {
 	}
 }
 
+func TestReshapeSlotsPreservesAutoGrow(t *testing.T) {
+	e, s := turnsEnvPer(t, "", "0.00119")
+	a := rangedAsk(e, "r", fakeMax, 8192)
+	a.Slots = 1
+	a.SlotsMax = 6
+	m, err := s.StartMind(context.Background(), a)
+	if err != nil || m.Phase != "ready" {
+		t.Fatalf("start: %v %+v", err, m)
+	}
+	// Request 3 slots without fixing ctx_per_slot: must fill card to largest ctx fitting at 3 slots,
+	// and keep the ctx range active for auto-grow.
+	res, err := s.Reshape("r", run.ShapeAsk{Slots: 3})
+	if err != nil || res.PutBack || res.Mind.Phase != "ready" {
+		t.Fatalf("reshape to 3 slots: err=%v res=%+v", err, res)
+	}
+	if res.Mind.Shape.Slots != 3 || res.Mind.Shape.CtxPerSlot <= 8192 {
+		t.Fatalf("expected 3 slots with maximized ctx > 8192, got %d x %d", res.Mind.Shape.Slots, res.Mind.Shape.CtxPerSlot)
+	}
+	var gotFloor, gotMax int
+	for _, mm := range s.Minds() {
+		if mm.Name == "r" {
+			gotFloor, gotMax = mm.CtxFloor, mm.CtxMax
+		}
+	}
+	if gotFloor != 8192 || gotMax != fakeMax {
+		t.Fatalf("ctx auto-grow range was lost after slots-only reshape: floor=%d max=%d", gotFloor, gotMax)
+	}
+}
+
 func TestRangePicksLargestThatFits(t *testing.T) {
 	e, s := turnsEnvPer(t, "", "0.00119")
 	a := rangedAsk(e, "r", fakeMax, 8192)

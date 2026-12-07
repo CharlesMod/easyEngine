@@ -285,8 +285,8 @@ func (s *Supervisor) reformMind(name string, in ShapeAsk, why string, auto bool)
 		out.Steps = append(out.Steps, Took{n, now.Sub(last).Seconds()})
 		last = now
 	}
-	if in.Slots < 1 || in.CtxPerSlot < 256 {
-		return out, &MindError{Status: 400, Code: "bad_request", Msg: "body must be {\"slots\": n >= 1, \"ctx_per_slot\": n >= 256}"}
+	if in.Slots < 1 || (in.CtxPerSlot != 0 && in.CtxPerSlot < 256) {
+		return out, &MindError{Status: 400, Code: "bad_request", Msg: "body must be {\"slots\": n >= 1} or {\"slots\": n >= 1, \"ctx_per_slot\": n >= 256}"}
 	}
 	out.DrainMax = in.DrainS
 	if out.DrainMax <= 0 {
@@ -308,10 +308,23 @@ func (s *Supervisor) reformMind(name string, in ShapeAsk, why string, auto bool)
 	next := ask
 	next.Slots, next.Ctx, next.Lazy = in.Slots, in.CtxPerSlot, false
 	grow := auto && ask.autoFill() // the engine's growth of an auto-fill mind: keeps its ctx/slot ranges and picks the shape itself
+	autoCtx := !grow && in.CtxPerSlot == 0
 	if grow {
 		next.Slots, next.SlotsMax, next.Ctx, next.CtxFloor = ask.Slots, ask.SlotsMax, ask.Ctx, ask.CtxFloor
+	} else if autoCtx {
+		// Caller asked for a specific slot count without fixing ctx_per_slot: pin slots and keep
+		// (or enable) context auto-fill so the card fills to whatever context fits at in.Slots,
+		// and continues auto-growing context as room frees.
+		next.SlotsMax = 0
+		next.Ctx, next.CtxFloor = ask.Ctx, ask.CtxFloor
+		if !next.ranged() {
+			next.CtxFloor = ctxStep
+			if next.Ctx < 131072 {
+				next.Ctx = 131072
+			}
+		}
 	} else {
-		next.CtxFloor = 0 // a shape asked explicitly lets go of auto-fill ranges
+		next.CtxFloor = 0 // a shape asked explicitly with both slots and ctx lets go of auto-fill ranges
 		next.SlotsMax = 0
 	}
 	if !laid || m.Phase != "ready" { // not running: its next laying takes the shape
@@ -325,12 +338,16 @@ func (s *Supervisor) reformMind(name string, in ShapeAsk, why string, auto bool)
 	s.minds.mu.Unlock()
 	// the fit before the stop: with the mind still up, the card's free memory plus what the mind
 	// holds there must take the new shape, else it is refused without an outage
-	if ans, ferr := s.Fit(context.Background(), next.FitAsk); ferr == nil && !grow {
+	fitCheck := next.FitAsk
+	if autoCtx {
+		fitCheck.Ctx, fitCheck.CtxFloor = next.CtxFloor, 0
+	}
+	if ans, ferr := s.Fit(context.Background(), fitCheck); ferr == nil && !grow {
 		cf := ans.Across
 		if len(ans.Alone) > 0 {
 			cf = &ans.Alone[0]
 		}
-		if cf != nil && cf.Fits == "yes" {
+		if cf != nil && cf.Fits == "yes" && !autoCtx {
 			pre := ans
 			next.pre = &pre // it fits with the mind still up: not asked again after the stop
 		}
@@ -528,6 +545,13 @@ func (s *Supervisor) keepShape(name string, a MindAsk) string {
 	for _, e := range list {
 		if e["name"] == name {
 			e["slots"], e["ctx_per_slot"], found = a.Slots, a.Ctx, true
+			if a.autoSlots() {
+				if a.Slots == 1 && a.SlotsMax == defaultAutoSlotsMax {
+					e["slots"] = "auto"
+				} else {
+					e["slots"] = map[string]int{"floor": a.Slots, "max": a.SlotsMax}
+				}
+			}
 			if a.ranged() {
 				e["ctx_per_slot"] = map[string]int{"max": a.Ctx, "floor": a.CtxFloor}
 			}

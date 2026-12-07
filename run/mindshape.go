@@ -319,8 +319,8 @@ func (s *Supervisor) reformMind(name string, in ShapeAsk, why string, auto bool)
 		next.Ctx, next.CtxFloor = ask.Ctx, ask.CtxFloor
 		if !next.ranged() {
 			next.CtxFloor = ctxStep
-			if next.Ctx < 131072 {
-				next.Ctx = 131072
+			if next.Ctx < 262144 {
+				next.Ctx = 262144
 			}
 		}
 	} else {

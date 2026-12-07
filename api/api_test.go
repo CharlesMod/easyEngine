@@ -220,6 +220,9 @@ func TestInstallErrors(t *testing.T) {
 	if c, _, _ := do(t, "POST", srv.URL+"/engine/v1/install", `{}`, csrf); c != 400 {
 		t.Fatalf("empty body: %d", c)
 	}
+	if c, body, _ := do(t, "POST", srv.URL+"/engine/v1/install", `{"backend_only":true}`, csrf); c != 202 {
+		t.Fatalf("backend_only install: %d %s", c, body)
+	}
 	if c, _, _ := do(t, "GET", srv.URL+"/engine/v1/install", "", nil); c != 405 {
 		t.Fatalf("GET install: %d", c)
 	}

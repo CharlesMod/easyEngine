@@ -65,7 +65,7 @@ func usage() {
   easy-engine plan    [--profile F]
   easy-engine gpu     [--profile F] [--host-pid N] [--json]
   easy-engine yield-look   (once, as JSON: what the yield sees on this machine)
-  easy-engine install --model ID [--yes]
+  easy-engine install (--model ID | --backend-only) [--backend ID] [--yes]
   easy-engine import  PATH
   easy-engine import-build --id ID --tag TAG PATH   a llama-server built here (a file, or its folder) as build ID@TAG
   easy-engine status | stop
@@ -232,13 +232,14 @@ func cmdInstall(args []string) int {
 	model := fs.String("model", "", "model id from the plan")
 	profile := fs.String("profile", "", "game profile file")
 	backend := fs.String("backend", "", "backend id (default: automatic)")
+	backendOnly := fs.Bool("backend-only", false, "install and select only the llama.cpp backend (no catalog model)")
 	yes := fs.Bool("yes", false, "do not ask")
-	if fs.Parse(args) != nil || *model == "" {
-		fmt.Fprintln(os.Stderr, "install needs --model ID")
+	if fs.Parse(args) != nil || (!*backendOnly && *model == "") {
+		fmt.Fprintln(os.Stderr, "install needs --model ID (or --backend-only)")
 		return 2
 	}
 	if tg, ok := app.Find(dirs.Data()); ok {
-		return installVia(tg, *model, *backend)
+		return installViaReq(tg, *model, *backend, *backendOnly)
 	}
 	s, err := supervisor(*profile, true)
 	if err != nil {
@@ -247,7 +248,11 @@ func cmdInstall(args []string) int {
 	}
 	defer s.Shutdown()
 	if !*yes {
-		fmt.Printf("Install %s into %s? [y/N] ", *model, dirs.Data())
+		what := *model
+		if *backendOnly && what == "" {
+			what = "model server backend"
+		}
+		fmt.Printf("Install %s into %s? [y/N] ", what, dirs.Data())
 		var a string
 		fmt.Scanln(&a)
 		if !strings.HasPrefix(strings.ToLower(a), "y") {
@@ -257,13 +262,21 @@ func cmdInstall(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	done := make(chan error, 1)
-	go func() { done <- s.InstallSync(ctx, *model, *backend) }()
+	if *backendOnly && *model == "" {
+		go func() { done <- s.InstallBackendSync(ctx, *backend) }()
+	} else {
+		go func() { done <- s.InstallSync(ctx, *model, *backend) }()
+	}
 	return waitBar(s, done)
 }
 
 func installVia(tg app.Target, model, backend string) int {
+	return installViaReq(tg, model, backend, false)
+}
+
+func installViaReq(tg app.Target, model, backend string, backendOnly bool) int {
 	c := &http.Client{Timeout: 10 * time.Second}
-	body, _ := json.Marshal(map[string]string{"model": model, "backend": backend})
+	body, _ := json.Marshal(map[string]any{"model": model, "backend": backend, "backend_only": backendOnly})
 	req, err := tg.NewRequest("POST", "/engine/v1/install", bytes.NewReader(body))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)

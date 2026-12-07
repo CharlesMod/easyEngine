@@ -113,6 +113,74 @@ func (s *Supervisor) InstallSync(ctx context.Context, model, backend string) err
 	return err
 }
 
+// InstallBackend starts a backend-only install job: probes hardware, fetches
+// and smoke-tests the right llama.cpp build for this machine, and selects it
+// in state without downloading any catalog model (for callers serving a bare
+// model path via /engine/v1/minds).
+func (s *Supervisor) InstallBackend(backend string) error {
+	s.Nudge("install")
+	s.mu.Lock()
+	if s.jobRunning {
+		s.mu.Unlock()
+		return ErrBusy
+	}
+	s.jobRunning = true
+	s.refreshLocked()
+	ctx, cancel := context.WithCancel(s.root)
+	s.jobCancel = cancel
+	s.mu.Unlock()
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		err := s.runInstallBackend(ctx, backend)
+		s.endJob(ctx, err, "Backend install")
+	}()
+	return nil
+}
+
+// InstallBackendSync installs and selects the llama.cpp backend and waits until
+// it is ready (the CLI uses it for `easy-engine install --backend-only`).
+func (s *Supervisor) InstallBackendSync(ctx context.Context, backend string) error {
+	s.Nudge("install")
+	s.mu.Lock()
+	if s.jobRunning {
+		s.mu.Unlock()
+		return ErrBusy
+	}
+	s.jobRunning = true
+	s.refreshLocked()
+	jctx, cancel := context.WithCancel(ctx)
+	s.jobCancel = cancel
+	s.mu.Unlock()
+	err := s.runInstallBackend(jctx, backend)
+	s.endJob(jctx, err, "Backend install")
+	return err
+}
+
+func (s *Supervisor) runInstallBackend(ctx context.Context, backendID string) error {
+	cat, err := s.catalog()
+	if err != nil {
+		return err
+	}
+	hw, err := s.Hardware(ctx, false)
+	if err != nil {
+		return err
+	}
+	if err := s.checkNeed(s.setupNeed(cat, hw, backendID), "model server"); err != nil {
+		return err
+	}
+	s.setPhase("downloading", "Installing the model server")
+	be, err := s.ensureBackend(ctx, cat, hw, backendID)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.selectBuildLocked(be)
+	s.mu.Unlock()
+	s.save()
+	return nil
+}
+
 func (s *Supervisor) endJob(ctx context.Context, err error, what string) {
 	s.mu.Lock()
 	s.jobRunning = false

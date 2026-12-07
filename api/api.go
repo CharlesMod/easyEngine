@@ -240,12 +240,22 @@ func (a *API) engine(w http.ResponseWriter, r *http.Request) {
 		}
 	case "install":
 		if need("POST") {
-			var in struct{ Model, Backend string }
-			if err := decode(r, &in); err != nil || in.Model == "" {
-				fail(w, 400, "body must be {\"model\": id, \"backend\": optional id}")
+			var in struct {
+				Model       string `json:"model"`
+				Backend     string `json:"backend"`
+				BackendOnly bool   `json:"backend_only"`
+			}
+			if err := decode(r, &in); err != nil || (!in.BackendOnly && in.Model == "") {
+				fail(w, 400, "body must be {\"model\": id, \"backend\": optional id} or {\"backend_only\": true, \"backend\": optional id}")
 				return
 			}
-			switch err := a.S.Install(in.Model, in.Backend); err {
+			var err error
+			if in.BackendOnly && in.Model == "" {
+				err = a.S.InstallBackend(in.Backend)
+			} else {
+				err = a.S.Install(in.Model, in.Backend)
+			}
+			switch err {
 			case nil:
 				writeJSON(w, 202, map[string]string{"status": "started"})
 			case run.ErrBusy:

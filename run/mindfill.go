@@ -325,7 +325,11 @@ func (s *Supervisor) StartMind(ctx context.Context, a MindAsk) (Mind, error) {
 		}
 		s.capCtx(m.Name, m.Shape.CtxPerSlot-ctxStep)
 		s.logf("mind %s: ran out of memory at %d per slot; laid once more at the next step down", m.Name, m.Shape.CtxPerSlot)
-		return s.startMind(ctx, ask)
+		m, err = s.startMind(ctx, ask)
+		break
+	}
+	if err == nil && m.Phase == "ready" {
+		s.pokeMindYield()
 	}
 	return m, err
 }

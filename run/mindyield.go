@@ -340,7 +340,7 @@ func (s *Supervisor) YieldNow(ctx context.Context, ask YieldAsk) YieldResult {
 			newOS = yield.NewOS
 		}
 		o := newOS()
-		after := s.readMindYield(ctx, o, cards)
+		after := s.readMindYield(ctx, o, cards, nil)
 		o.Close()
 		if after.ok {
 			s.minds.mu.Lock()
@@ -464,7 +464,7 @@ func (s *Supervisor) ensureManualYieldWatcher() {
 	}()
 }
 
-func (s *Supervisor) readMindYield(ctx context.Context, o yield.OS, cards []gpusense.Adapter) mindYieldReading {
+func (s *Supervisor) readMindYield(ctx context.Context, o yield.OS, cards []gpusense.Adapter, except []yield.Launch) mindYieldReading {
 	src := probe.OSSources{}
 	r := mindYieldReading{others: map[int]int{}, names: map[int]string{}}
 	if runtime.GOOS == "darwin" {
@@ -492,7 +492,7 @@ func (s *Supervisor) readMindYield(ctx context.Context, o yield.OS, cards []gpus
 	for _, a := range cards {
 		on[a.Index] = true
 	}
-	skip := s.yieldExcluded(o, nil)
+	skip := s.yieldExcluded(o, except)
 	for _, p := range ps {
 		if !on[p.Adapter] || skip(p.PID, p.Name) {
 			continue
@@ -502,6 +502,17 @@ func (s *Supervisor) readMindYield(ctx context.Context, o yield.OS, cards []gpus
 	}
 	r.ok = true
 	return r
+}
+
+func splitMindLaunches(all []yield.Launch, except map[string]bool) (games, skipped []yield.Launch) {
+	for _, l := range all {
+		if l.AppID != "" && except[l.AppID] {
+			skipped = append(skipped, l)
+		} else {
+			games = append(games, l)
+		}
+	}
+	return games, skipped
 }
 
 // mindYieldLoop runs while the engine runs, with yield on.
@@ -517,41 +528,77 @@ func (s *Supervisor) mindYieldLoop() {
 	if y.Policy.Floor > 0 {
 		floor = y.Policy.Floor
 	}
+	bigJump := floor
+	if y.MinNewMiB > bigJump {
+		bigJump = y.MinNewMiB
+	}
+	if bigJump < 512 {
+		bigJump = 512
+	}
+	exceptIDs := map[string]bool{}
+	for _, id := range y.Except {
+		if id = strings.TrimSpace(id); id != "" {
+			exceptIDs[id] = true
+		}
+	}
 	newOS := y.OS
 	if newOS == nil {
 		newOS = yield.NewOS
 	}
 	o := newOS()
 	defer o.Close()
+	watcher, hasWatcher := o.(yield.Watcher)
+	var words yield.Words
+	defer func() { words.Release() }()
+	armWatch := func(cs []gpusense.Adapter) {
+		if len(cs) == 1 && cs[0].PCI != "" {
+			o.Adapter(cs[0].PCI)
+		}
+		if !hasWatcher {
+			return
+		}
+		if noder, ok := o.(yield.Noder); ok && words.Stop != nil && words.Set == noder.NodeSet() {
+			return
+		}
+		words.Release()
+		words = watcher.Watch()
+	}
+
 	memDrop := unifiedMemDropPct
 	darwin := runtime.GOOS == "darwin"
 	// watchdog for silence: no platform raises an event when another program takes card memory, so
-	// the minds' reading is taken each second (a clock by necessity)
+	// the minds' reading is taken each second (a clock by necessity); launcher and GPU-open events
+	// wake this loop immediately without waiting for the ticker.
 	t := time.NewTicker(every)
 	defer t.Stop()
 	var (
-		cards     []gpusense.Adapter // the cards watched: the running minds', kept while they are away
-		base      map[int]int        // per program, what it held when the minds were last all ready
-		memBase   int                // macOS: the free level then
-		oursMiB   int                // macOS: what the minds held on the GPU, read across their stop
-		oursPct   int                // and so of the memory, in points of the free level
-		held      map[int]int        // with the minds away: the readings their coming back is set against
-		away      []string
+		cards       []gpusense.Adapter // the cards watched: the running minds', kept while they are away
+		base        map[int]int        // per program, what it held when the minds were last all ready
+		baseOpeners map[int]string     // processes already holding the GPU device open at baseline
+		memBase     int                // macOS: the free level then
+		oursMiB     int                // macOS: what the minds held on the GPU, read across their stop
+		oursPct     int                // and so of the memory, in points of the free level
+		held        map[int]int        // with the minds away: the readings their coming back is set against
+		away        []string
 		since       time.Time // the readings have said "gone" or "steady" since
 		waitMove    bool      // a mind did not fit beside it: try again once the readings move
-		requireGone bool      // manual game yield handoff: wait for game VRAM to drop, never lay beside a paused game
+		requireGone bool      // game / opener / manual yield: wait for game to exit, never lay beside a paused game
 		said        string    // the last "gone" or "steady" said, so a flicker is not said again
-		strikes   int
-		reason    string
-		yieldedAt time.Time
+		strikes     int
+		reason      string
+		yieldedAt   time.Time
 	)
 	ctx := s.root
 	wake := s.yieldWakeCh()
 	for {
+		wokeByOpen := false
 		select {
 		case <-ctx.Done():
 			return
 		case <-wake:
+		case <-words.Launches:
+		case <-words.Opens:
+			wokeByOpen = true
 		case <-t.C:
 		}
 
@@ -653,7 +700,7 @@ func (s *Supervisor) mindYieldLoop() {
 					s.setMindsAway(false)
 					continue
 				}
-				r := s.readMindYield(ctx, o, cards)
+				r := s.readMindYield(ctx, o, cards, nil)
 				if !r.ok || within(r.others, base, floor/2) {
 					s.logf("yield (minds): manual hold over (%s); card clear", reason)
 					away, base, strikes, requireGone = nil, nil, 0, false
@@ -671,42 +718,108 @@ func (s *Supervisor) mindYieldLoop() {
 		if away == nil {
 			ready, running := s.mindsReady()
 			if len(running) == 0 || !ready {
-				base, strikes = nil, 0 // nothing laid, or a mind is loading: no baseline yet
+				base, baseOpeners, strikes = nil, nil, 0 // nothing laid, or a mind is loading: no baseline yet
 				continue
 			}
+			games, except := splitMindLaunches(o.Launches(), exceptIDs)
+			skip := s.yieldExcluded(o, except)
 			if base == nil {
 				cards = s.mindAdapters()
-				r := s.readMindYield(ctx, o, cards)
+				armWatch(cards)
+				r := s.readMindYield(ctx, o, cards, except)
 				if !r.ok {
 					continue
 				}
 				base, memBase = r.others, r.freePct
-				if !darwin || r.pressure < 4 {
-					what := fmt.Sprintf("another program holds %d MiB more on them", floor)
+				baseOpeners = o.Openers(func(pid int) bool { return skip(pid, "") })
+				if len(games) == 0 && (!darwin || r.pressure < 4) {
+					what := fmt.Sprintf("a game launches, a new app opens the GPU, or another program holds %d MiB more on them", floor)
 					if darwin {
-						what = fmt.Sprintf("pressure critical, at %d%% free or under, or %d MiB more on the GPU", memBase-memDrop, floor)
+						what = fmt.Sprintf("a game launches, pressure critical, at %d%% free or under, or %d MiB more on the GPU", memBase-memDrop, floor)
 					}
-					s.logf("yield (minds): watching %s; %s; gives way when %s", cardWords(cards), r, what)
+					watchNote := ""
+					if words.Set != "" {
+						watchNote = " [" + words.Set + "]"
+					}
+					s.logf("yield (minds): watching %s%s; %s; gives way when %s", cardWords(cards), watchNote, r, what)
 					continue
 				}
-				// laid into critical pressure: these readings stand for what the minds came back to,
-				// and the pressure itself makes them give way (below)
+				// laid into an active game or critical pressure: check immediately below
 			}
-			r := s.readMindYield(ctx, o, cards)
-			if !r.ok {
-				continue
-			}
+
 			why := ""
-			switch {
-			case darwin && r.pressure >= 4:
-				why = "memory pressure " + pressureWord(r.pressure)
-			case darwin && r.freePct > 0 && r.freePct <= memBase-memDrop:
-				why = fmt.Sprintf("memory: %d%% free, was %d%%", r.freePct, memBase)
-			default:
-				for _, pid := range sortedPids(r.others) {
-					if g := r.others[pid] - base[pid]; g > floor {
-						why = fmt.Sprintf("%s, which took %d MiB on %s", r.name(pid), g, map[bool]string{true: "the GPU", false: "the card"}[darwin])
-						break
+			fastStop := false
+			gameYield := false
+
+			// 1. Instant launcher game detection (Steam / Lutris / umu / registry.vdf):
+			//    0 strikes, skip slow KV dump so VRAM is free before the game allocates.
+			if len(games) > 0 {
+				why = "game " + games[0].Label()
+				fastStop, gameYield = true, true
+			}
+
+			// 2. Instant GPU device open detection (Linux inotify on /dev/nvidiaN, /dev/dri/renderD*):
+			//    catches direct Wine / Proton / non-Steam games (like GTA VI) the millisecond
+			//    they touch the GPU, before they allocate gigabytes of VRAM.
+			if why == "" && !darwin {
+				openers := o.Openers(func(pid int) bool { return skip(pid, "") })
+				newPID, newName := 0, ""
+				for _, pid := range sortedMapKeys(openers) {
+					name := openers[pid]
+					if _, existed := baseOpeners[pid]; existed || skip(pid, name) {
+						continue
+					}
+					newPID, newName = pid, name
+					break
+				}
+				if newPID > 0 {
+					// Brief 50 ms settle when woken by inotify so transient probes
+					// that open and immediately close the device node never false-trigger.
+					if wokeByOpen {
+						select {
+						case <-ctx.Done():
+							return
+						case <-time.After(50 * time.Millisecond):
+						}
+						again := o.Openers(func(pid int) bool { return skip(pid, "") })
+						if _, stillOpen := again[newPID]; !stillOpen {
+							newPID = 0
+						}
+					}
+					if newPID > 0 {
+						label := fmt.Sprintf("pid %d", newPID)
+						if newName != "" {
+							label = fmt.Sprintf("%s (pid %d)", newName, newPID)
+						}
+						why = label + " opened the GPU"
+						fastStop, gameYield = true, true
+					}
+				}
+			}
+
+			// 3. VRAM / memory pressure fallback (Windows non-Steam, macOS unified memory,
+			//    or an already-open process ramping up VRAM).
+			var r mindYieldReading
+			if why == "" {
+				r = s.readMindYield(ctx, o, cards, except)
+				if !r.ok {
+					continue
+				}
+				switch {
+				case darwin && r.pressure >= 4:
+					why = "memory pressure " + pressureWord(r.pressure)
+					fastStop = true
+				case darwin && r.freePct > 0 && r.freePct <= memBase-memDrop:
+					why = fmt.Sprintf("memory: %d%% free, was %d%%", r.freePct, memBase)
+				default:
+					for _, pid := range sortedPids(r.others) {
+						if g := r.others[pid] - base[pid]; g > floor {
+							why = fmt.Sprintf("%s, which took %d MiB on %s", r.name(pid), g, map[bool]string{true: "the GPU", false: "the card"}[darwin])
+							if g >= bigJump {
+								fastStop, gameYield = true, true
+							}
+							break
+						}
 					}
 				}
 			}
@@ -714,16 +827,25 @@ func (s *Supervisor) mindYieldLoop() {
 				strikes = 0
 				continue
 			}
-			if strikes++; strikes < 2 { // two readings in a row: a short-lived spike is not another program's use
-				continue
+			// Small non-game VRAM bumps require 2 readings in a row; game launches,
+			// GPU device opens, and large VRAM jumps yield immediately on strike 1.
+			if !fastStop {
+				if strikes++; strikes < 2 {
+					continue
+				}
 			}
 			strikes, reason, yieldedAt = 0, why, time.Now()
-			s.logf("yield (minds): giving way to %s (%s); stopping %s, slots kept", why, r, strings.Join(running, ", "))
-			for _, n := range running {
-				s.StopMind(n)
+			s.setMindsAway(true)
+			if fastStop {
+				s.logf("yield (minds): giving way immediately to %s; fast-stopping %s (skip_save=true)", why, strings.Join(running, ", "))
+			} else {
+				s.logf("yield (minds): giving way to %s (%s); stopping %s, slots kept", why, r, strings.Join(running, ", "))
 			}
-			after := s.readMindYield(ctx, o, cards)
-			if darwin {
+			for _, n := range running {
+				_ = s.stopMind(n, fastStop)
+			}
+			after := s.readMindYield(ctx, o, cards, except)
+			if darwin && r.ok {
 				oursMiB = max(r.others[darwinRow]-after.others[darwinRow], 0)
 				// the minds' share of the memory is what they wired for the GPU (weights, cache): the
 				// free level lags a stop by seconds, and the others move it meanwhile
@@ -732,12 +854,31 @@ func (s *Supervisor) mindYieldLoop() {
 				}
 				base = map[int]int{darwinRow: base[darwinRow] - oursMiB}
 			}
-			held, away, since, waitMove, said = after.others, running, time.Time{}, false, ""
-			s.setMindsAway(true)
-			s.logf("yield (minds): gave way in %.1f s; now %s", time.Since(yieldedAt).Seconds(), after)
+			held, away, since, waitMove, requireGone, said = after.others, running, time.Time{}, false, gameYield, ""
+			s.logf("yield (minds): gave way in %.2f s; now %s", time.Since(yieldedAt).Seconds(), after)
 			continue
 		}
-		r := s.readMindYield(ctx, o, cards)
+		games, except := splitMindLaunches(o.Launches(), exceptIDs)
+		if len(games) > 0 {
+			since = time.Time{}
+			continue
+		}
+		skip := s.yieldExcluded(o, except)
+		if requireGone && !darwin {
+			openers := o.Openers(func(pid int) bool { return skip(pid, "") })
+			openerAlive := false
+			for pid, name := range openers {
+				if _, existed := baseOpeners[pid]; !existed && !skip(pid, name) {
+					openerAlive = true
+					break
+				}
+			}
+			if openerAlive {
+				since = time.Time{}
+				continue
+			}
+		}
+		r := s.readMindYield(ctx, o, cards, except)
 		if !r.ok {
 			continue
 		}
@@ -815,6 +956,15 @@ func within(a, b map[int]int, tol int) bool {
 }
 
 func sortedPids(m map[int]int) []int {
+	var ps []int
+	for p := range m {
+		ps = append(ps, p)
+	}
+	sort.Ints(ps)
+	return ps
+}
+
+func sortedMapKeys(m map[int]string) []int {
 	var ps []int
 	for p := range m {
 		ps = append(ps, p)

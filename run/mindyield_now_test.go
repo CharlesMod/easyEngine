@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -224,5 +225,134 @@ func TestYieldNowWatchPID(t *testing.T) {
 	_ = cmd.Wait()
 	until(t, "bonfire restored after watched PID exits", func() bool {
 		return !s.MindsAway() && mindPhase(s, "bonfire") == "ready"
+	})
+}
+
+type eventYieldOS struct {
+	mu       sync.Mutex
+	launches []yield.Launch
+	openers  map[int]string
+	launchCh chan struct{}
+	openCh   chan struct{}
+}
+
+func newEventYieldOS() *eventYieldOS {
+	return &eventYieldOS{
+		openers:  map[int]string{},
+		launchCh: make(chan struct{}, 4),
+		openCh:   make(chan struct{}, 4),
+	}
+}
+
+func (o *eventYieldOS) Launches() []yield.Launch {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return append([]yield.Launch(nil), o.launches...)
+}
+
+func (o *eventYieldOS) Openers(skip func(int) bool) map[int]string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	out := map[int]string{}
+	for pid, name := range o.openers {
+		if skip != nil && skip(pid) {
+			continue
+		}
+		out[pid] = name
+	}
+	return out
+}
+
+func (o *eventYieldOS) Adapter(string)    {}
+func (o *eventYieldOS) Under(int, int) bool { return false }
+func (o *eventYieldOS) Close()            {}
+func (o *eventYieldOS) Watch() yield.Words {
+	return yield.Words{Launches: o.launchCh, Opens: o.openCh, Stop: func() {}}
+}
+
+func TestMindYieldInstantOnGPUOpenAndLauncherGame(t *testing.T) {
+	testkit.SkipWindows(t)
+	e := testkit.New(t)
+	e.InstallFake()
+	if err := os.WriteFile(filepath.Join(e.Data, "state.json"), []byte(`{"mode":"local","backend":"fake","kv_type":"q4_0"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	modelPath := filepath.Join(e.Ctl, "mine.gguf")
+	testkit.WriteGGUF(t, e.Ctl, "mine.gguf", true)
+
+	eos := newEventYieldOS()
+	cfg := e.Config()
+	cfg.NoAutoStart = true
+	cfg.StartSleeping = true
+	cfg.Sense = func(ctx context.Context, ours []int, host int) gpusense.Picture {
+		return gpusense.Picture{
+			Adapters: []gpusense.Adapter{{Index: 0, Vendor: "nvidia", VendorID: 0x10de, Name: "RTX 5080", UUID: "GPU-fake-0", DedicatedMiB: 16303}},
+			Sources:  map[string]string{"fake": "ok"},
+		}
+	}
+	cfg.Others = func(context.Context, probe.GPU, []int) (int, error) { return 0, nil }
+	cfg.Yield = &run.YieldConfig{
+		Every:  10 * time.Second, // long ticker proves kernel event wakes immediately without polling
+		Policy: yield.Config{Grace: 50 * time.Millisecond, Steady: 100 * time.Millisecond, Floor: 256},
+		Except: []string{"294100"},
+		OS:     func() yield.OS { return eos },
+		Procs:  func(ctx context.Context, as []gpusense.Adapter) []gpusense.Process { return nil },
+	}
+
+	s := e.StartSup(cfg)
+	ask := run.MindAsk{Name: "bonfire"}
+	ask.Path = modelPath
+	ask.Ctx, ask.Slots, ask.Cards = 4096, 1, []int{0}
+	s.Register(ask)
+	if _, err := s.StartMind(context.Background(), ask); err != nil {
+		t.Fatalf("StartMind bonfire: %v", err)
+	}
+
+	// StartMind pokes mindYieldLoop immediately, so armWatch + baseline finish right away.
+	time.Sleep(60 * time.Millisecond)
+
+	// 0. Excepted Steam AppID (294100 = RimWorld) must NOT trigger yield.
+	eos.mu.Lock()
+	eos.launches = []yield.Launch{{PID: 66666, Kind: "steam", AppID: "294100", Exe: "RimWorldLinux"}}
+	eos.mu.Unlock()
+	eos.launchCh <- struct{}{}
+	time.Sleep(80 * time.Millisecond)
+	if s.MindsAway() || mindPhase(s, "bonfire") != "ready" {
+		t.Fatalf("excepted AppID 294100 should not yield bonfire (away=%v phase=%s)", s.MindsAway(), mindPhase(s, "bonfire"))
+	}
+	eos.mu.Lock()
+	eos.launches = nil
+	eos.mu.Unlock()
+
+	// 1. Direct Wine / GTA VI process opens /dev/nvidia0 with 0 MiB allocated yet -> instant yield!
+	eos.mu.Lock()
+	eos.openers[77777] = "GTA6.exe"
+	eos.mu.Unlock()
+	eos.openCh <- struct{}{}
+
+	until(t, "bonfire yielded immediately on GPU device open before VRAM alloc", func() bool {
+		return s.MindsAway() && mindPhase(s, "bonfire") == "stopped"
+	})
+
+	// Close the GPU opener -> bonfire restores after steady window.
+	eos.mu.Lock()
+	delete(eos.openers, 77777)
+	eos.mu.Unlock()
+	eos.openCh <- struct{}{} // marks gone -> starts steady clock
+	time.Sleep(150 * time.Millisecond)
+	eos.openCh <- struct{}{} // steady elapsed -> restores bonfire
+	until(t, "bonfire restored after GPU opener closes", func() bool {
+		return !s.MindsAway() && mindPhase(s, "bonfire") == "ready"
+	})
+	time.Sleep(60 * time.Millisecond)
+
+	// 2. Steam / umu launcher starts a non-excepted game -> instant yield!
+	eos.mu.Lock()
+	eos.launches = []yield.Launch{{PID: 88888, Kind: "umu", Exe: "larp.exe"}}
+	eos.mu.Unlock()
+	eos.launchCh <- struct{}{}
+
+	until(t, "bonfire yielded immediately on umu game launch", func() bool {
+		return s.MindsAway() && mindPhase(s, "bonfire") == "stopped"
 	})
 }

@@ -127,7 +127,11 @@ func (s *Supervisor) yieldExcluded(o yield.OS, except []yield.Launch) func(pid i
 	fixed := s.fixedPids()
 	ignore := map[string]bool{}
 	for _, n := range append(append([]string{}, builtinIgnore...), y.Ignore...) {
-		ignore[normName(n)] = true
+		k := normName(n)
+		ignore[k] = true
+		if len(k) > 15 {
+			ignore[k[:15]] = true // Linux /proc/<pid>/comm truncates to 15 bytes
+		}
 	}
 	ids := map[string]bool{}
 	for _, id := range y.Except {

@@ -177,10 +177,21 @@ func (s *Supervisor) fixedPids() map[int]bool {
 	return fixed
 }
 
-// builtinIgnore is never a reason to yield: nvidia-smi opens the card to read it (the engine,
-// monitors and dashboards run it every second, and on a two-card machine one call outlives the
-// 200 ms second look), but it allocates nothing a game would miss.
-var builtinIgnore = []string{"nvidia-smi"}
+// builtinIgnore is never a reason to yield: nvidia-smi opens the card to read it,
+// and desktop compositors, portals, chat clients, and store helpers hold GPU handles
+// for UI rendering without needing local LLMs to unload.
+var builtinIgnore = []string{
+	"nvidia-smi",
+	"kwin_wayland",
+	"plasmashell",
+	"xwayland",
+	"xdg-desktop-portal-kde",
+	"xdg-desktop-portal-gtk",
+	"xdg-desktop-portal-gnome",
+	"steamwebhelper",
+	"steam",
+	"discord",
+}
 
 func normName(n string) string {
 	n = strings.ToLower(filepath.Base(strings.ReplaceAll(strings.TrimSpace(n), `\`, "/")))

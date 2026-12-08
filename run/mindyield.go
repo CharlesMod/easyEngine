@@ -240,6 +240,9 @@ func (s *Supervisor) YieldStatus() YieldResult {
 	}
 	if s.minds.away {
 		res.Status = "yielded"
+		res.Reason = s.minds.awayReason
+		res.Minds = append([]string(nil), s.minds.awayMinds...)
+		res.YieldedAt = s.minds.awaySince
 	}
 	if my := s.minds.manualYield; my != nil && !my.released {
 		res.Manual = true
@@ -367,17 +370,28 @@ func (s *Supervisor) YieldNow(ctx context.Context, ask YieldAsk) YieldResult {
 	return res
 }
 
-// ReleaseYield lifts an active manual yield immediately and wakes restoration.
+// ReleaseYield lifts an active manual or auto yield immediately and wakes restoration.
 func (s *Supervisor) ReleaseYield(ctx context.Context) YieldResult {
 	t0 := time.Now()
 	s.minds.mu.Lock()
 	my := s.minds.manualYield
 	if my == nil {
 		away := s.minds.away
+		reason := s.minds.awayReason
+		minds := append([]string(nil), s.minds.awayMinds...)
+		if away {
+			s.minds.forceRelease = true
+		}
 		s.minds.mu.Unlock()
+		if away {
+			s.logf("yield (minds): force-released via API (%s)", reason)
+			s.pokeMindYield()
+		}
 		return YieldResult{
 			Status:    "released",
 			Away:      away,
+			Reason:    reason,
+			Minds:     minds,
 			ElapsedMs: time.Since(t0).Milliseconds(),
 		}
 	}
@@ -518,9 +532,12 @@ func splitMindLaunches(all []yield.Launch, except map[string]bool) (games, skipp
 // mindYieldLoop runs while the engine runs, with yield on.
 func (s *Supervisor) mindYieldLoop() {
 	y := s.cfg.Yield
-	every, steady, floor := time.Second, 60*time.Second, 128
+	every, grace, steady, floor := time.Second, 15*time.Second, 60*time.Second, 128
 	if y.Every > 0 {
 		every = y.Every
+	}
+	if y.Policy.Grace > 0 {
+		grace = y.Policy.Grace
 	}
 	if y.Policy.Steady > 0 {
 		steady = y.Policy.Steady
@@ -583,6 +600,7 @@ func (s *Supervisor) mindYieldLoop() {
 		since       time.Time // the readings have said "gone" or "steady" since
 		waitMove    bool      // a mind did not fit beside it: try again once the readings move
 		requireGone bool      // game / opener / manual yield: wait for game to exit, never lay beside a paused game
+		openerPID   int       // specific PID that triggered a GPU-open yield (0 for launcher / VRAM / manual yields)
 		said        string    // the last "gone" or "steady" said, so a flicker is not said again
 		strikes     int
 		reason      string
@@ -602,9 +620,12 @@ func (s *Supervisor) mindYieldLoop() {
 		case <-t.C:
 		}
 
-		// Check for an active or newly released manual yield (POST/DELETE /engine/v1/yield).
+		// Check for an active or newly released manual yield (POST/DELETE /engine/v1/yield),
+		// or a force-release of an active auto-yield.
 		s.minds.mu.Lock()
 		my := s.minds.manualYield
+		forceRel := s.minds.forceRelease
+		s.minds.forceRelease = false
 		var (
 			hasManual  bool
 			myReleased bool
@@ -636,6 +657,31 @@ func (s *Supervisor) mindYieldLoop() {
 			}
 		}
 		s.minds.mu.Unlock()
+
+		if forceRel && !hasManual && away != nil {
+			if len(away) == 0 {
+				away, base, strikes, requireGone, openerPID = nil, nil, 0, false, 0
+				s.setMindsAway(false)
+				continue
+			}
+			s.logf("yield (minds): force-released (%s); laying %s again", reason, strings.Join(away, ", "))
+			var left []string
+			for _, n := range away {
+				if _, err := s.StartMind(ctx, MindAsk{Name: n}); err != nil {
+					s.logf("yield (minds): %s not laid after force-release: %v", n, err)
+					left = append(left, n)
+				}
+			}
+			if len(left) > 0 {
+				away, since, waitMove, said = left, time.Time{}, true, ""
+				s.setMindsAwayInfo(true, reason, left, yieldedAt)
+				s.logf("yield (minds): %s wait for the readings to move", strings.Join(left, ", "))
+				continue
+			}
+			away, base, strikes, since, waitMove, requireGone, openerPID, said = nil, nil, 0, time.Time{}, false, false, 0, ""
+			s.setMindsAway(false)
+			continue
+		}
 
 		if hasManual {
 			if len(myMinds) > 0 {
@@ -750,6 +796,7 @@ func (s *Supervisor) mindYieldLoop() {
 			why := ""
 			fastStop := false
 			gameYield := false
+			triggerOpenerPID := 0
 
 			// 1. Instant launcher game detection (Steam / Lutris / umu / registry.vdf):
 			//    0 strikes, skip slow KV dump so VRAM is free before the game allocates.
@@ -792,7 +839,7 @@ func (s *Supervisor) mindYieldLoop() {
 							label = fmt.Sprintf("%s (pid %d)", newName, newPID)
 						}
 						why = label + " opened the GPU"
-						fastStop, gameYield = true, true
+						fastStop, gameYield, triggerOpenerPID = true, true, newPID
 					}
 				}
 			}
@@ -835,7 +882,7 @@ func (s *Supervisor) mindYieldLoop() {
 				}
 			}
 			strikes, reason, yieldedAt = 0, why, time.Now()
-			s.setMindsAway(true)
+			s.setMindsAwayInfo(true, why, running, yieldedAt)
 			if fastStop {
 				s.logf("yield (minds): giving way immediately to %s; fast-stopping %s (skip_save=true)", why, strings.Join(running, ", "))
 			} else {
@@ -854,7 +901,7 @@ func (s *Supervisor) mindYieldLoop() {
 				}
 				base = map[int]int{darwinRow: base[darwinRow] - oursMiB}
 			}
-			held, away, since, waitMove, requireGone, said = after.others, running, time.Time{}, false, gameYield, ""
+			held, away, since, waitMove, requireGone, openerPID, said = after.others, running, time.Time{}, false, gameYield, triggerOpenerPID, ""
 			s.logf("yield (minds): gave way in %.2f s; now %s", time.Since(yieldedAt).Seconds(), after)
 			continue
 		}
@@ -864,26 +911,29 @@ func (s *Supervisor) mindYieldLoop() {
 			continue
 		}
 		skip := s.yieldExcluded(o, except)
-		if requireGone && !darwin {
-			openers := o.Openers(func(pid int) bool { return skip(pid, "") })
-			openerAlive := false
-			for pid, name := range openers {
-				if _, existed := baseOpeners[pid]; !existed && !skip(pid, name) {
-					openerAlive = true
-					break
-				}
-			}
-			if openerAlive {
-				since = time.Time{}
-				continue
-			}
-		}
 		r := s.readMindYield(ctx, o, cards, except)
 		if !r.ok {
 			continue
 		}
+		// Only wait on the specific PID that triggered a GPU-open yield, never on
+		// unrelated desktop apps (like Discord or browsers) opened mid-game.
+		// If a non-launcher opener stays below floor MiB past Grace, treat it as a
+		// lightweight desktop app rather than deadlocking restore indefinitely.
+		if openerPID > 0 && !darwin {
+			openers := o.Openers(func(pid int) bool { return skip(pid, "") })
+			if _, stillOpen := openers[openerPID]; stillOpen {
+				if time.Since(yieldedAt) < grace || r.others[openerPID]-base[openerPID] > floor {
+					since = time.Time{}
+					continue
+				}
+				s.logf("yield (minds): %s stayed under %d MiB after %s; no longer blocking restore", reason, floor, grace)
+				openerPID = 0
+			} else {
+				openerPID = 0
+			}
+		}
 		memOK := !darwin || (r.pressure < 4 && (r.freePct == 0 || r.freePct-oursPct >= memBase-memDrop/2))
-		gone := memOK && within(r.others, base, floor/2)
+		gone := memOK && within(r.others, base, floor)
 		still := memOK && within(r.others, held, floor/2) && within(held, r.others, floor/2)
 		if !still {
 			held, waitMove = r.others, false // the readings moved: steady is counted again from here
@@ -892,18 +942,22 @@ func (s *Supervisor) mindYieldLoop() {
 			since = time.Time{}
 			continue
 		}
+		waitDur := steady
+		if gone {
+			waitDur = grace
+		}
 		if since.IsZero() {
 			since = time.Now()
 			if gone && said != "gone" {
-				s.logf("yield (minds): %s is over (%s); coming back after %s steady", reason, r, steady)
+				s.logf("yield (minds): %s is over (%s); coming back after %s", reason, r, waitDur)
 				said = "gone"
 			} else if !gone && said != "steady" {
-				s.logf("yield (minds): %s holds steady (%s); laying the minds beside it after %s steady", reason, r, steady)
+				s.logf("yield (minds): %s holds steady (%s); laying the minds beside it after %s steady", reason, r, waitDur)
 				said = "steady"
 			}
 			continue
 		}
-		if time.Since(since) < steady {
+		if time.Since(since) < waitDur {
 			continue
 		}
 		how := "back"
@@ -920,11 +974,12 @@ func (s *Supervisor) mindYieldLoop() {
 		}
 		if len(left) > 0 {
 			away, since, waitMove = left, time.Time{}, true
+			s.setMindsAwayInfo(true, reason, left, yieldedAt)
 			s.logf("yield (minds): %s wait for the readings to move", strings.Join(left, ", "))
 			continue
 		}
-		s.logf("yield (minds): %s laid again %.1f s after the way was clear", strings.Join(away, ", "), time.Since(since).Seconds()-steady.Seconds())
-		away, base, strikes, requireGone = nil, nil, 0, false
+		s.logf("yield (minds): %s laid again %.1f s after the way was clear", strings.Join(away, ", "), time.Since(since).Seconds()-waitDur.Seconds())
+		away, base, strikes, requireGone, openerPID = nil, nil, 0, false, 0
 		s.setMindsAway(false)
 	}
 }
@@ -942,6 +997,28 @@ func (s *Supervisor) MindsAway() bool {
 func (s *Supervisor) setMindsAway(on bool) {
 	s.minds.mu.Lock()
 	s.minds.away = on
+	if !on {
+		s.minds.awayReason = ""
+		s.minds.awayMinds = nil
+		s.minds.awaySince = time.Time{}
+		s.minds.forceRelease = false
+	}
+	s.minds.mu.Unlock()
+}
+
+func (s *Supervisor) setMindsAwayInfo(on bool, reason string, minds []string, since time.Time) {
+	s.minds.mu.Lock()
+	s.minds.away = on
+	if on {
+		s.minds.awayReason = reason
+		s.minds.awayMinds = append([]string(nil), minds...)
+		s.minds.awaySince = since
+	} else {
+		s.minds.awayReason = ""
+		s.minds.awayMinds = nil
+		s.minds.awaySince = time.Time{}
+		s.minds.forceRelease = false
+	}
 	s.minds.mu.Unlock()
 }
 

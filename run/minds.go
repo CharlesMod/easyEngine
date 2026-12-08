@@ -219,6 +219,12 @@ type mindReg struct {
 	away bool
 	// manualYield: an explicit pre-emptive yield requested via YieldNow (POST /engine/v1/yield).
 	manualYield *manualYieldState
+	// awayReason / awayMinds / awaySince expose active auto-yield metadata in GET /engine/v1/yield.
+	awayReason string
+	awayMinds  []string
+	awaySince  time.Time
+	// forceRelease lets DELETE /engine/v1/yield unstick an active auto-yield immediately.
+	forceRelease bool
 	// yieldWake wakes mindYieldLoop immediately on manual yield or release.
 	yieldWake chan struct{}
 	// manualLoop guards the fallback watcher when --yield-to-games is off.

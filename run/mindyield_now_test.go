@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -354,5 +355,104 @@ func TestMindYieldInstantOnGPUOpenAndLauncherGame(t *testing.T) {
 
 	until(t, "bonfire yielded immediately on umu game launch", func() bool {
 		return s.MindsAway() && mindPhase(s, "bonfire") == "stopped"
+	})
+}
+
+func TestMindYieldRestoresAfterGameWhenDesktopAppOpensMidGame(t *testing.T) {
+	testkit.SkipWindows(t)
+	e := testkit.New(t)
+	e.InstallFake()
+	if err := os.WriteFile(filepath.Join(e.Data, "state.json"), []byte(`{"mode":"local","backend":"fake","kv_type":"q4_0"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	modelPath := filepath.Join(e.Ctl, "mine.gguf")
+	testkit.WriteGGUF(t, e.Ctl, "mine.gguf", true)
+
+	eos := newEventYieldOS()
+	var (
+		procMu sync.Mutex
+		procs  []gpusense.Process
+	)
+	cfg := e.Config()
+	cfg.NoAutoStart = true
+	cfg.StartSleeping = true
+	cfg.Sense = func(ctx context.Context, ours []int, host int) gpusense.Picture {
+		return gpusense.Picture{
+			Adapters: []gpusense.Adapter{{Index: 0, Vendor: "nvidia", VendorID: 0x10de, Name: "RTX 5080", UUID: "GPU-fake-0", DedicatedMiB: 16303}},
+			Sources:  map[string]string{"fake": "ok"},
+		}
+	}
+	cfg.Others = func(context.Context, probe.GPU, []int) (int, error) { return 0, nil }
+	cfg.Yield = &run.YieldConfig{
+		Every:  30 * time.Millisecond,
+		Policy: yield.Config{Grace: 80 * time.Millisecond, Steady: 10 * time.Second, Floor: 512},
+		OS:     func() yield.OS { return eos },
+		Procs: func(ctx context.Context, as []gpusense.Adapter) []gpusense.Process {
+			procMu.Lock()
+			defer procMu.Unlock()
+			return append([]gpusense.Process(nil), procs...)
+		},
+	}
+
+	s := e.StartSup(cfg)
+	ask := run.MindAsk{Name: "bonfire"}
+	ask.Path = modelPath
+	ask.Ctx, ask.Slots, ask.Cards = 4096, 1, []int{0}
+	s.Register(ask)
+	if _, err := s.StartMind(context.Background(), ask); err != nil {
+		t.Fatalf("StartMind bonfire: %v", err)
+	}
+	time.Sleep(60 * time.Millisecond)
+
+	// 1. Game launches via umu-run -> bonfire yields immediately.
+	eos.mu.Lock()
+	eos.launches = []yield.Launch{{PID: 88888, Kind: "umu", Exe: "larp.exe"}}
+	eos.mu.Unlock()
+	eos.launchCh <- struct{}{}
+	until(t, "bonfire yielded for umu game", func() bool {
+		return s.MindsAway() && mindPhase(s, "bonfire") == "stopped"
+	})
+
+	// YieldStatus must expose the auto-yield reason and mind list.
+	st := s.YieldStatus()
+	if !st.Away || st.Manual || !strings.Contains(st.Reason, "larp.exe") || len(st.Minds) != 1 || st.Minds[0] != "bonfire" {
+		t.Fatalf("expected auto-yield metadata in YieldStatus, got %+v", st)
+	}
+
+	// 2. While the game is running, an unignored desktop app (e.g. Electron chat app)
+	//    opens /dev/nvidia0 and holds 280 MiB (under floor=512, above floor/2=256).
+	eos.mu.Lock()
+	eos.openers[27064] = "ElectronChat"
+	eos.mu.Unlock()
+	procMu.Lock()
+	procs = []gpusense.Process{{Adapter: 0, PID: 27064, Name: "ElectronChat", DedicatedMiB: 280}}
+	procMu.Unlock()
+
+	// 3. Game exits while ElectronChat stays open with 280 MiB.
+	//    bonfire MUST restore after Grace (80ms), NOT wait for Steady (10s) and NOT deadlock!
+	eos.mu.Lock()
+	eos.launches = nil
+	eos.mu.Unlock()
+	eos.launchCh <- struct{}{}
+
+	until(t, "bonfire restored after game exited despite desktop app staying open", func() bool {
+		return !s.MindsAway() && mindPhase(s, "bonfire") == "ready"
+	})
+
+	// 4. Verify ReleaseYield can immediately unstick an active auto-yield even if a game is listed.
+	eos.mu.Lock()
+	eos.launches = []yield.Launch{{PID: 88889, Kind: "umu", Exe: "stuck.exe"}}
+	eos.mu.Unlock()
+	eos.launchCh <- struct{}{}
+	until(t, "bonfire yielded for second umu game", func() bool {
+		return s.MindsAway() && mindPhase(s, "bonfire") == "stopped"
+	})
+	eos.mu.Lock()
+	eos.launches = nil
+	eos.mu.Unlock()
+	// Even before Grace elapses (set a long grace via immediate release), ReleaseYield forces restore!
+	s.ReleaseYield(context.Background())
+	until(t, "bonfire restored immediately via ReleaseYield on auto-yield", func() bool {
+		return !s.MindsAway() && mindPhase(s, "bonfire") == "ready"
 	})
 }

@@ -116,6 +116,18 @@ var entries = map[string]entry{
 		_, _, err := f.book.LetGo("k", f.room, "b1")
 		return 0, 0, err
 	}},
+	"Book.PerfOf": {call: func(f feed) (float64, float64, error) {
+		p := f.book.PerfOf("k")
+		return p.DecodeTokPerS, 0, nil
+	}},
+	"Book.RecordPerf": {call: func(f feed) (float64, float64, error) {
+		p, _ := f.book.RecordPerf("k", 1000, 50, stamp)
+		return p.DecodeTokPerS, 50, nil
+	}},
+	"Book.RecordWake": {call: func(f feed) (float64, float64, error) {
+		p, _ := f.book.RecordWake("k", 5.5, stamp)
+		return p.WakeSeconds, 5.5, nil
+	}},
 	"Room.Budget": {room: true, call: func(f feed) (float64, float64, error) {
 		_, _, err := f.room.Budget()
 		return 0, 0, err

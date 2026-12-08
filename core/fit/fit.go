@@ -2057,6 +2057,18 @@ type Calib struct {
 	// Consts is the set of constants of the seed FixedMiB was worked out against (the reading less
 	// that seed's other figures); nil, as an older build wrote it, is the default set.
 	Consts *Consts `json:"consts,omitempty"`
+	// Perf holds exponentially smoothed inference and wake timings learned for this (model, GPU, backend).
+	Perf *PerfStats `json:"perf,omitempty"`
+}
+
+// PerfStats holds exponentially smoothed inference and load timings learned
+// for one (model, GPU, backend) entry in the calibration book.
+type PerfStats struct {
+	PrefillTokPerS float64 `json:"prefill_tok_s,omitempty"`
+	DecodeTokPerS  float64 `json:"decode_tok_s,omitempty"`
+	WakeSeconds    float64 `json:"wake_seconds,omitempty"`
+	Samples        int     `json:"samples,omitempty"`
+	WakeSamples    int     `json:"wake_samples,omitempty"`
 }
 
 // CapLift is what a cap was measured under: the room (Room.Budget, or Room.RAMBudget for a run
@@ -2125,6 +2137,72 @@ type Book struct {
 // BookKey keys the book by model sha256, GPU name and backend id.
 func BookKey(modelSHA, gpuName, backendID string) string {
 	return modelSHA + "|" + gpuName + "|" + backendID
+}
+
+// PerfOf returns the learned inference and wake timings for key (zero value when unknown).
+func (b *Book) PerfOf(key string) PerfStats {
+	if b == nil || key == "" {
+		return PerfStats{}
+	}
+	if e, ok := b.Entries[key]; ok && e.Perf != nil {
+		return *e.Perf
+	}
+	return PerfStats{}
+}
+
+func ewma(prev, sample, alpha float64) float64 {
+	if prev <= 0 {
+		return sample
+	}
+	return prev*(1-alpha) + sample*alpha
+}
+
+// RecordPerf updates the smoothed prefill and decode speeds (tok/s) for key in the book.
+// Non-positive values are ignored independently so a short prompt can still update decode speed.
+func (b *Book) RecordPerf(key string, prefillTokS, decodeTokS float64, now time.Time) (PerfStats, bool) {
+	if b == nil || key == "" || (prefillTokS <= 0 && decodeTokS <= 0) {
+		return PerfStats{}, false
+	}
+	if b.Entries == nil {
+		b.Entries = map[string]Calib{}
+	}
+	e := b.Entries[key]
+	if e.Perf == nil {
+		e.Perf = &PerfStats{}
+	}
+	if prefillTokS > 0 {
+		e.Perf.PrefillTokPerS = math.Round(ewma(e.Perf.PrefillTokPerS, prefillTokS, 0.25)*10) / 10
+	}
+	if decodeTokS > 0 {
+		e.Perf.DecodeTokPerS = math.Round(ewma(e.Perf.DecodeTokPerS, decodeTokS, 0.25)*10) / 10
+	}
+	e.Perf.Samples++
+	if !now.IsZero() {
+		e.Updated = now
+	}
+	b.Entries[key] = e
+	return *e.Perf, true
+}
+
+// RecordWake updates the smoothed model wake/load time (seconds) for key in the book.
+func (b *Book) RecordWake(key string, wakeSeconds float64, now time.Time) (PerfStats, bool) {
+	if b == nil || key == "" || wakeSeconds <= 0 {
+		return PerfStats{}, false
+	}
+	if b.Entries == nil {
+		b.Entries = map[string]Calib{}
+	}
+	e := b.Entries[key]
+	if e.Perf == nil {
+		e.Perf = &PerfStats{}
+	}
+	e.Perf.WakeSeconds = math.Round(ewma(e.Perf.WakeSeconds, wakeSeconds, 0.30)*100) / 100
+	e.Perf.WakeSamples++
+	if !now.IsZero() {
+		e.Updated = now
+	}
+	b.Entries[key] = e
+	return *e.Perf, true
 }
 
 // Footprint overlays what the book knows (the fixed load from a reading taken, marked Measured;

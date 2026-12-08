@@ -17,9 +17,13 @@ import (
 
 // replyTimings is the timings object of a llama-server completion reply.
 type replyTimings struct {
-	CacheN     int `json:"cache_n"`
-	PromptN    int `json:"prompt_n"`
-	PredictedN int `json:"predicted_n"`
+	CacheN             int     `json:"cache_n"`
+	PromptN            int     `json:"prompt_n"`
+	PromptMS           float64 `json:"prompt_ms"`
+	PromptPerSecond    float64 `json:"prompt_per_second"`
+	PredictedN         int     `json:"predicted_n"`
+	PredictedMS        float64 `json:"predicted_ms"`
+	PredictedPerSecond float64 `json:"predicted_per_second"`
 }
 
 // timingsTap passes a reply body through and, once it is read to its end or closed, hands done
@@ -82,6 +86,24 @@ func (a *API) tapHealth(base func(*http.Response) error, mind, client string, sl
 		if resp.StatusCode == http.StatusOK && resp.Header.Get("Content-Encoding") == "" {
 			resp.Body = &timingsTap{rc: resp.Body, done: func(t replyTimings) {
 				a.S.HealthCall(mind, client, slot, t.CacheN, t.PromptN, t.PredictedN)
+				var prefillTokS, decodeTokS float64
+				if t.PromptN >= 16 {
+					if t.PromptPerSecond > 0 {
+						prefillTokS = t.PromptPerSecond
+					} else if t.PromptMS > 0 {
+						prefillTokS = float64(t.PromptN) / (t.PromptMS / 1000.0)
+					}
+				}
+				if t.PredictedN >= 8 {
+					if t.PredictedPerSecond > 0 {
+						decodeTokS = t.PredictedPerSecond
+					} else if t.PredictedMS > 0 {
+						decodeTokS = float64(t.PredictedN) / (t.PredictedMS / 1000.0)
+					}
+				}
+				if prefillTokS > 0 || decodeTokS > 0 {
+					a.S.RecordMindPerf(mind, prefillTokS, decodeTokS)
+				}
 			}}
 		}
 		return nil

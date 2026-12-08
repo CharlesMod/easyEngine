@@ -132,6 +132,12 @@ type Mind struct {
 	// LastShape is its last re-forming: from, to, why, and whether the engine chose it.
 	LastShape *ShapeNote `json:"last_shape,omitempty"`
 
+	// Learned inference and wake timings from the calibration book (state.json),
+	// exposed for ready, asleep, and stopped minds alike so routers can pick the fastest frame.
+	PrefillTokPerS float64 `json:"prefill_tok_s,omitempty"`
+	DecodeTokPerS  float64 `json:"decode_tok_s,omitempty"`
+	WakeSeconds    float64 `json:"wake_seconds,omitempty"`
+
 	profiles  map[string]catalog.SamplerProfile
 	projector bool
 }
@@ -174,6 +180,7 @@ type mindRun struct {
 	// for measuring it again after calls (its card memory grows at call time: pictures, batches)
 	seed     fit.Footprint
 	gpu      string
+	bookKey  string
 	peakMiB  int
 	readyMiB int
 	recorded int         // the reading last kept in the book
@@ -201,6 +208,7 @@ type mindReg struct {
 	turn    turnState      // the gate of the minds that take turns (mindturns.go)
 	file    string         // serve --minds FILE, where a re-formed shape is kept for the next start
 	growth  map[string]int // card memory a mind's calls were seen to add over its reading at ready, by book key
+	perfSaveAt map[string]time.Time // last state.json flush per book key for perf stats
 	notes   map[string]*ShapeNote
 	seq     int
 	pic     gpusense.Picture // the cards' ids and buses, read once
@@ -292,6 +300,118 @@ func (s *Supervisor) calibrateMind(ctx context.Context, m Mind, seed fit.Footpri
 // projectorCallMiB is what a mind with a projector was seen to add at call time on a P40 (a
 // 26B with its F16 projector: 24026 MiB at ready, 24239 after a picture), until it is measured.
 const projectorCallMiB = 256
+
+// mindGPUName returns the GPU label used in book keys for a mind laid on cards.
+// Single-card minds keep the exact adapter name (matching calibrateMind's VRAM key);
+// multi-card minds join adapter names with "+".
+func mindGPUName(adapters []gpusense.Adapter, cards []int) string {
+	if len(cards) == 0 {
+		return ""
+	}
+	var names []string
+	for _, c := range cards {
+		if ad, ok := adapterOf(adapters, c); ok && ad.Name != "" {
+			names = append(names, ad.Name)
+		}
+	}
+	return strings.Join(names, "+")
+}
+
+// RecordMindPerf records measured prefill and decode speeds (tok/s) from a
+// completed inference call into the calibration book (state.json).
+func (s *Supervisor) RecordMindPerf(name string, prefillTokS, decodeTokS float64) {
+	if name == "" || (prefillTokS <= 0 && decodeTokS <= 0) {
+		return
+	}
+	s.minds.mu.Lock()
+	mr := s.minds.m[name]
+	var key string
+	if mr != nil {
+		key = mr.bookKey
+		if key == "" && mr.Path != "" {
+			gpu := mr.gpu
+			if gpu == "" {
+				gpu = mindGPUName(s.minds.pic.Adapters, mr.Cards)
+			}
+			if gpu != "" {
+				key = s.mindKey(mr.Path, gpu)
+				mr.bookKey = key
+			}
+		}
+	}
+	s.minds.mu.Unlock()
+	if key == "" {
+		return
+	}
+
+	now := time.Now()
+	s.mu.Lock()
+	prev := s.st.Book.PerfOf(key)
+	perf, ok := s.st.Book.RecordPerf(key, prefillTokS, decodeTokS, now)
+	s.mu.Unlock()
+	if !ok {
+		return
+	}
+
+	var (
+		saveNow bool
+		saySnap *Mind
+	)
+	s.minds.mu.Lock()
+	if s.minds.perfSaveAt == nil {
+		s.minds.perfSaveAt = map[string]time.Time{}
+	}
+	if perf.Samples <= 3 || now.Sub(s.minds.perfSaveAt[key]) >= 30*time.Second {
+		s.minds.perfSaveAt[key] = now
+		saveNow = true
+	}
+	if cur := s.minds.m[name]; cur != nil && cur == mr {
+		cur.PrefillTokPerS = perf.PrefillTokPerS
+		cur.DecodeTokPerS = perf.DecodeTokPerS
+		cur.WakeSeconds = perf.WakeSeconds
+		if prev.Samples == 0 ||
+			relShift(prev.DecodeTokPerS, perf.DecodeTokPerS) >= 0.15 ||
+			relShift(prev.PrefillTokPerS, perf.PrefillTokPerS) >= 0.15 {
+			snap := cur.Mind
+			saySnap = &snap
+		}
+	}
+	s.minds.mu.Unlock()
+
+	if saveNow {
+		s.save()
+	}
+	if saySnap != nil {
+		s.say("minds", name, *saySnap)
+	}
+}
+
+func relShift(a, b float64) float64 {
+	if a <= 0 {
+		if b > 0 {
+			return 1
+		}
+		return 0
+	}
+	d := b - a
+	if d < 0 {
+		d = -d
+	}
+	return d / a
+}
+
+func (s *Supervisor) recordMindWake(key string, wakeS float64) fit.PerfStats {
+	if key == "" || wakeS <= 0 {
+		return fit.PerfStats{}
+	}
+	s.mu.Lock()
+	perf, ok := s.st.Book.RecordWake(key, wakeS, time.Now())
+	s.mu.Unlock()
+	if ok {
+		s.save()
+	}
+	return perf
+}
 
 // calibrateAt keeps a reading of a mind's card memory in the book.
 func (s *Supervisor) calibrateAt(m Mind, seed fit.Footprint, key, gpu string, mib int, what string) {
@@ -386,8 +506,15 @@ func slotCallMind(url, action, file string, slot int) (int, error) {
 
 // Minds is GET /engine/v1/minds.
 func (s *Supervisor) Minds() []Mind {
+	type keyRef struct {
+		path string
+		gpu  string
+		key  string
+	}
 	s.minds.mu.Lock()
 	out := []Mind{}
+	refs := []keyRef{}
+	adapters := append([]gpusense.Adapter(nil), s.minds.pic.Adapters...)
 	for _, m := range s.minds.m {
 		mm := m.Mind
 		mm.CtxPerSlot = mm.Shape.CtxPerSlot
@@ -396,6 +523,11 @@ func (s *Supervisor) Minds() []Mind {
 		}
 		mm.Held = s.minds.held[mm.Name]
 		out = append(out, mm)
+		gpu := m.gpu
+		if gpu == "" {
+			gpu = mindGPUName(adapters, mm.Cards)
+		}
+		refs = append(refs, keyRef{path: mm.Path, gpu: gpu, key: m.bookKey})
 	}
 	for n, a := range s.minds.asks {
 		if _, ok := s.minds.m[n]; !ok {
@@ -413,9 +545,33 @@ func (s *Supervisor) Minds() []Mind {
 				mm.CtxPerSlot = a.Ctx
 			}
 			out = append(out, mm)
+			refs = append(refs, keyRef{path: mm.Path, gpu: mindGPUName(adapters, mm.Cards)})
 		}
 	}
 	s.minds.mu.Unlock()
+
+	// Overlay persisted book performance/wake stats outside s.minds.mu to avoid lock nesting.
+	keys := make([]string, len(refs))
+	for i, r := range refs {
+		if r.key != "" {
+			keys[i] = r.key
+		} else if r.path != "" && r.gpu != "" {
+			keys[i] = s.mindKey(r.path, r.gpu)
+		}
+	}
+	s.mu.Lock()
+	for i, k := range keys {
+		if k == "" {
+			continue
+		}
+		if p := s.st.Book.PerfOf(k); p.PrefillTokPerS > 0 || p.DecodeTokPerS > 0 || p.WakeSeconds > 0 {
+			out[i].PrefillTokPerS = p.PrefillTokPerS
+			out[i].DecodeTokPerS = p.DecodeTokPerS
+			out[i].WakeSeconds = p.WakeSeconds
+		}
+	}
+	s.mu.Unlock()
+
 	for i := range out { // each slot busy or not, from the server, outside the lock
 		if out[i].Phase == "ready" {
 			out[i].SlotsNow = slotsNow(fmt.Sprintf("http://127.0.0.1:%d", out[i].Port))
@@ -811,16 +967,35 @@ func (s *Supervisor) startMind(ctx context.Context, a MindAsk) (Mind, error) {
 	m := mr.Mind
 	s.minds.mu.Unlock()
 	if m.Phase == "ready" {
-		gpu := ""
+		gpu := mindGPUName(pic.Adapters, m.Cards)
+		key := ""
+		if gpu != "" && m.Path != "" {
+			key = s.mindKey(m.Path, gpu)
+		}
+		wakeS := time.Since(t0).Seconds()
+		for _, tk := range m.Load {
+			if tk.Step == "total" && tk.S > 0 {
+				wakeS = tk.S
+			}
+		}
+		perf := s.recordMindWake(key, wakeS)
+		s.minds.mu.Lock()
+		mr.gpu, mr.bookKey = gpu, key
+		mr.PrefillTokPerS = perf.PrefillTokPerS
+		mr.DecodeTokPerS = perf.DecodeTokPerS
+		mr.WakeSeconds = perf.WakeSeconds
+		s.minds.mu.Unlock()
+
+		singleGPU := ""
 		if ad, ok := adapterOf(pic.Adapters, m.Cards[0]); ok {
-			gpu = ad.Name
+			singleGPU = ad.Name
 		}
 		if seed, _, _, err := s.footprintFor(a.Model, a.Path, ans.KVType); err == nil {
 			seed = s.mtpSeed(seed, ans.Path, a.FitAsk)
 			s.minds.mu.Lock()
-			mr.seed, mr.gpu = seed, gpu
+			mr.seed = seed
 			s.minds.mu.Unlock()
-			go s.calibrateMind(context.Background(), m, seed, gpu)
+			go s.calibrateMind(context.Background(), m, seed, singleGPU)
 		}
 	}
 	s.minds.mu.Lock()

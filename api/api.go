@@ -3,10 +3,12 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"strconv"
@@ -345,6 +347,32 @@ func (a *API) engine(w http.ResponseWriter, r *http.Request) {
 			a.S.Nudge("wake")
 			go a.S.Wake()
 			writeJSON(w, 202, map[string]string{"status": "waking"})
+		}
+	case "yield":
+		switch r.Method {
+		case "GET":
+			writeJSON(w, 200, a.S.YieldStatus())
+		case "POST":
+			var in run.YieldAsk
+			if r.Body != nil {
+				b, err := io.ReadAll(io.LimitReader(r.Body, 1<<16))
+				if err != nil {
+					fail(w, 400, err.Error())
+					return
+				}
+				if len(bytes.TrimSpace(b)) > 0 {
+					if err := json.Unmarshal(b, &in); err != nil {
+						fail(w, 400, "body must be {\"reason\": optional, \"hold_s\": optional, \"pid\": optional, \"skip_save\": optional, \"release\": optional}")
+						return
+					}
+				}
+			}
+			writeJSON(w, 200, a.S.YieldNow(ctx, in))
+		case "DELETE":
+			writeJSON(w, 200, a.S.ReleaseYield(ctx))
+		default:
+			w.Header().Set("Allow", "GET, POST, DELETE")
+			fail(w, http.StatusMethodNotAllowed, "use GET, POST or DELETE")
 		}
 	case "settings":
 		switch r.Method {

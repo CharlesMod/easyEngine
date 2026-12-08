@@ -217,6 +217,12 @@ type mindReg struct {
 	// away: the minds gave way to another program (mindyield.go); nothing
 	// but their coming back lays them until it is false again
 	away bool
+	// manualYield: an explicit pre-emptive yield requested via YieldNow (POST /engine/v1/yield).
+	manualYield *manualYieldState
+	// yieldWake wakes mindYieldLoop immediately on manual yield or release.
+	yieldWake chan struct{}
+	// manualLoop guards the fallback watcher when --yield-to-games is off.
+	manualLoop bool
 }
 
 func (r *mindReg) byCard() map[int][]string {
@@ -756,8 +762,9 @@ func (s *Supervisor) startMind(ctx context.Context, a MindAsk) (Mind, error) {
 	s.minds.mu.Lock()
 	mr.proc, mr.Pid = proc, proc.Pid
 	s.minds.m[a.Name] = mr
+	snap := mr.Mind
 	s.minds.mu.Unlock()
-	s.say("minds", a.Name, mr.Mind)
+	s.say("minds", a.Name, snap)
 	go func() {
 		<-proc.Done()
 		quiet.Stop()
@@ -817,6 +824,10 @@ func (s *Supervisor) startMind(ctx context.Context, a MindAsk) (Mind, error) {
 
 // StopMind is DELETE /engine/v1/minds/<name>: the server is stopped and the mind said gone.
 func (s *Supervisor) StopMind(name string) error {
+	return s.stopMind(name, false)
+}
+
+func (s *Supervisor) stopMind(name string, skipSave bool) error {
 	s.minds.mu.Lock()
 	m, ok := s.minds.m[name]
 	if ok {
@@ -827,7 +838,7 @@ func (s *Supervisor) StopMind(name string) error {
 		return &MindError{Status: 404, Code: "mind_unknown", Msg: "no mind of that name"}
 	}
 	if m.proc != nil && !m.proc.Exited() {
-		if m.Phase == "ready" { // its prompt cache kept for the next time it is laid
+		if m.Phase == "ready" && !skipSave { // its prompt cache kept for the next time it is laid
 			s.saveMindSlots(m.Mind)
 		}
 		m.proc.Stop(10 * time.Second) // the lifecycle's own grace before a kill

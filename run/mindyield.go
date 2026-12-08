@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/CharlesMod/easyEngine/host"
+	"github.com/CharlesMod/easyEngine/lifecycle"
 	"github.com/CharlesMod/easyEngine/probe"
 	"github.com/CharlesMod/easyEngine/probe/gpusense"
 	"github.com/CharlesMod/easyEngine/yield"
@@ -105,6 +106,10 @@ func pressureWord(p int) string {
 func (s *Supervisor) mindAdapters() []gpusense.Adapter {
 	s.minds.mu.Lock()
 	defer s.minds.mu.Unlock()
+	return s.mindAdaptersLocked()
+}
+
+func (s *Supervisor) mindAdaptersLocked() []gpusense.Adapter {
 	seen := map[int]bool{}
 	var out []gpusense.Adapter
 	for _, m := range s.minds.m {
@@ -121,8 +126,342 @@ func (s *Supervisor) mindAdapters() []gpusense.Adapter {
 			}
 		}
 	}
+	if len(out) == 0 && len(s.minds.pic.Adapters) > 0 {
+		out = append(out, s.minds.pic.Adapters...)
+	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Index < out[j].Index })
 	return out
+}
+
+// defaultManualYieldHold is the default minimum hold window for a standalone
+// pre-emptive yield (POST /engine/v1/yield with no hold_s and no pid): long
+// enough for a heavy game to launch and allocate VRAM, after which auto-yield
+// keeps minds off the card until the game exits.
+const defaultManualYieldHold = 90 * time.Second
+
+// YieldAsk is POST /engine/v1/yield: force an immediate pre-emptive GPU yield
+// (or release an active manual yield when Release is true).
+type YieldAsk struct {
+	Reason   string `json:"reason,omitempty"`
+	HoldS    int    `json:"hold_s,omitempty"`
+	Pid      int    `json:"pid,omitempty"`
+	SkipSave bool   `json:"skip_save,omitempty"`
+	Release  bool   `json:"release,omitempty"`
+}
+
+// YieldResult is the JSON response for GET / POST / DELETE /engine/v1/yield.
+type YieldResult struct {
+	Status      string    `json:"status"` // "yielded" | "released" | "idle"
+	Away        bool      `json:"away"`
+	Manual      bool      `json:"manual"`
+	Reason      string    `json:"reason,omitempty"`
+	Stopped     []string  `json:"stopped,omitempty"`
+	Minds       []string  `json:"minds,omitempty"`
+	AlreadyAway bool      `json:"already_away,omitempty"`
+	HeldUntil   time.Time `json:"held_until,omitempty"`
+	WatchPID    int       `json:"watch_pid,omitempty"`
+	YieldedAt   time.Time `json:"yielded_at,omitempty"`
+	ElapsedMs   int64     `json:"elapsed_ms,omitempty"`
+}
+
+type manualYieldState struct {
+	reason    string
+	cards     []gpusense.Adapter
+	base      map[int]int
+	memBase   int
+	minds     []string
+	startedAt time.Time
+	holdUntil time.Time
+	watchPID  int
+	released  bool
+}
+
+func (m *manualYieldState) active(now time.Time) bool {
+	if m == nil || m.released {
+		return false
+	}
+	if !m.holdUntil.IsZero() && now.Before(m.holdUntil) {
+		return true
+	}
+	if m.watchPID > 0 && lifecycle.PidAlive(m.watchPID) {
+		return true
+	}
+	return false
+}
+
+func mergeNames(a, b []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, s := range a {
+		if s != "" && !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	for _, s := range b {
+		if s != "" && !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (s *Supervisor) yieldWakeCh() <-chan struct{} {
+	s.minds.mu.Lock()
+	defer s.minds.mu.Unlock()
+	if s.minds.yieldWake == nil {
+		s.minds.yieldWake = make(chan struct{}, 1)
+	}
+	return s.minds.yieldWake
+}
+
+func (s *Supervisor) pokeMindYield() {
+	s.minds.mu.Lock()
+	if s.minds.yieldWake == nil {
+		s.minds.yieldWake = make(chan struct{}, 1)
+	}
+	ch := s.minds.yieldWake
+	s.minds.mu.Unlock()
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+// YieldStatus reports whether minds are currently yielded (manually or by auto-yield).
+func (s *Supervisor) YieldStatus() YieldResult {
+	s.minds.mu.Lock()
+	defer s.minds.mu.Unlock()
+	res := YieldResult{
+		Status: "idle",
+		Away:   s.minds.away,
+	}
+	if s.minds.away {
+		res.Status = "yielded"
+	}
+	if my := s.minds.manualYield; my != nil && !my.released {
+		res.Manual = true
+		res.Reason = my.reason
+		res.Minds = append([]string(nil), my.minds...)
+		res.HeldUntil = my.holdUntil
+		res.WatchPID = my.watchPID
+		res.YieldedAt = my.startedAt
+	}
+	return res
+}
+
+// YieldNow forces an immediate, synchronous GPU yield before a heavy app or game
+// launches. It stops all running minds (waiting until llama-server exits so VRAM
+// is actually free before returning), pauses any single-model server, marks
+// minds away so incoming calls get 503 minds_away instead of reloading VRAM, and
+// holds until hold_s elapses and/or watch pid exits before handing off to
+// auto-yield (or restoring if the card is clear).
+func (s *Supervisor) YieldNow(ctx context.Context, ask YieldAsk) YieldResult {
+	if ask.Release {
+		return s.ReleaseYield(ctx)
+	}
+	t0 := time.Now()
+	reason := strings.TrimSpace(ask.Reason)
+	if reason == "" {
+		reason = "manual yield"
+	}
+	var hold time.Duration
+	switch {
+	case ask.HoldS > 0:
+		hold = time.Duration(ask.HoldS) * time.Second
+	case ask.Pid <= 0:
+		hold = defaultManualYieldHold
+	}
+	var holdUntil time.Time
+	if hold > 0 {
+		holdUntil = t0.Add(hold)
+	}
+
+	s.minds.mu.Lock()
+	alreadyAway := s.minds.away
+	var running []string
+	for n, m := range s.minds.m {
+		if m.Phase != "ended" {
+			running = append(running, n)
+		}
+	}
+	sort.Strings(running)
+	cards := s.mindAdaptersLocked()
+	s.minds.away = true
+	if s.minds.manualYield == nil || s.minds.manualYield.released {
+		s.minds.manualYield = &manualYieldState{
+			reason:    reason,
+			cards:     cards,
+			minds:     append([]string(nil), running...),
+			startedAt: t0,
+			holdUntil: holdUntil,
+			watchPID:  ask.Pid,
+		}
+	} else {
+		my := s.minds.manualYield
+		my.minds = mergeNames(my.minds, running)
+		if len(my.cards) == 0 {
+			my.cards = cards
+		}
+		if reason != "" {
+			my.reason = reason
+		}
+		if !holdUntil.IsZero() && holdUntil.After(my.holdUntil) {
+			my.holdUntil = holdUntil
+		}
+		if ask.Pid > 0 {
+			my.watchPID = ask.Pid
+		}
+		my.released = false
+	}
+	s.minds.mu.Unlock()
+
+	if len(running) > 0 {
+		s.logf("yield (manual): giving way immediately to %s; stopping %s (skip_save=%v)", reason, strings.Join(running, ", "), ask.SkipSave)
+		for _, n := range running {
+			_ = s.stopMind(n, ask.SkipSave)
+		}
+	} else {
+		s.logf("yield (manual): holding GPU clear for %s (no running minds; hold=%s pid=%d)", reason, hold, ask.Pid)
+	}
+
+	// If single-model local mode is also loaded, put it to sleep synchronously too.
+	if s.yieldState().loaded {
+		s.SleepBy(true)
+	}
+
+	// Capture a fresh VRAM baseline of other apps after our minds exited so
+	// auto-yield detects the game's upcoming VRAM allocation once the hold ends.
+	if s.cfg.Yield != nil {
+		newOS := s.cfg.Yield.OS
+		if newOS == nil {
+			newOS = yield.NewOS
+		}
+		o := newOS()
+		after := s.readMindYield(ctx, o, cards)
+		o.Close()
+		if after.ok {
+			s.minds.mu.Lock()
+			if my := s.minds.manualYield; my != nil && my.base == nil {
+				my.base = after.others
+				my.memBase = after.freePct
+			}
+			s.minds.mu.Unlock()
+		}
+		s.pokeMindYield()
+	} else {
+		s.ensureManualYieldWatcher()
+	}
+
+	elapsed := time.Since(t0)
+	if len(running) > 0 {
+		s.logf("yield (manual): freed GPU for %s in %.2fs", reason, elapsed.Seconds())
+	}
+
+	res := s.YieldStatus()
+	res.Stopped = running
+	res.AlreadyAway = alreadyAway && len(running) == 0
+	res.ElapsedMs = elapsed.Milliseconds()
+	return res
+}
+
+// ReleaseYield lifts an active manual yield immediately and wakes restoration.
+func (s *Supervisor) ReleaseYield(ctx context.Context) YieldResult {
+	t0 := time.Now()
+	s.minds.mu.Lock()
+	my := s.minds.manualYield
+	if my == nil {
+		away := s.minds.away
+		s.minds.mu.Unlock()
+		return YieldResult{
+			Status:    "released",
+			Away:      away,
+			ElapsedMs: time.Since(t0).Milliseconds(),
+		}
+	}
+	my.released = true
+	minds := append([]string(nil), my.minds...)
+	reason := my.reason
+	s.minds.mu.Unlock()
+
+	s.logf("yield (manual): released (%s)", reason)
+
+	if s.cfg.Yield != nil {
+		s.pokeMindYield()
+	} else {
+		s.restoreManualMinds(ctx, minds)
+	}
+
+	return YieldResult{
+		Status:    "released",
+		Away:      s.MindsAway(),
+		Manual:    false,
+		Reason:    reason,
+		Minds:     minds,
+		ElapsedMs: time.Since(t0).Milliseconds(),
+	}
+}
+
+func (s *Supervisor) restoreManualMinds(ctx context.Context, names []string) {
+	s.minds.mu.Lock()
+	s.minds.manualYield = nil
+	s.minds.mu.Unlock()
+	for _, n := range names {
+		if _, err := s.StartMind(ctx, MindAsk{Name: n}); err != nil {
+			s.logf("yield (manual): %s not restored: %v", n, err)
+		}
+	}
+	s.setMindsAway(false)
+}
+
+// ensureManualYieldWatcher handles hold expiration / watchPID exit when the
+// engine was started without --yield-to-games (so mindYieldLoop is not running).
+func (s *Supervisor) ensureManualYieldWatcher() {
+	s.minds.mu.Lock()
+	if s.minds.manualLoop {
+		s.minds.mu.Unlock()
+		return
+	}
+	s.minds.manualLoop = true
+	s.minds.mu.Unlock()
+
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		defer func() {
+			s.minds.mu.Lock()
+			s.minds.manualLoop = false
+			s.minds.mu.Unlock()
+		}()
+		t := time.NewTicker(500 * time.Millisecond)
+		defer t.Stop()
+		wake := s.yieldWakeCh()
+		for {
+			s.minds.mu.Lock()
+			my := s.minds.manualYield
+			if my == nil {
+				s.minds.mu.Unlock()
+				return
+			}
+			active := my.active(time.Now())
+			minds := append([]string(nil), my.minds...)
+			reason := my.reason
+			s.minds.mu.Unlock()
+			if !active {
+				s.logf("yield (manual): hold ended (%s); restoring %s", reason, strings.Join(minds, ", "))
+				s.restoreManualMinds(s.root, minds)
+				return
+			}
+			select {
+			case <-s.root.Done():
+				return
+			case <-wake:
+			case <-t.C:
+			}
+		}
+	}()
 }
 
 func (s *Supervisor) readMindYield(ctx context.Context, o yield.OS, cards []gpusense.Adapter) mindYieldReading {
@@ -198,20 +537,137 @@ func (s *Supervisor) mindYieldLoop() {
 		oursPct   int                // and so of the memory, in points of the free level
 		held      map[int]int        // with the minds away: the readings their coming back is set against
 		away      []string
-		since     time.Time // the readings have said "gone" or "steady" since
-		waitMove  bool      // a mind did not fit beside it: try again once the readings move
-		said      string    // the last "gone" or "steady" said, so a flicker is not said again
+		since       time.Time // the readings have said "gone" or "steady" since
+		waitMove    bool      // a mind did not fit beside it: try again once the readings move
+		requireGone bool      // manual game yield handoff: wait for game VRAM to drop, never lay beside a paused game
+		said        string    // the last "gone" or "steady" said, so a flicker is not said again
 		strikes   int
 		reason    string
 		yieldedAt time.Time
 	)
 	ctx := s.root
+	wake := s.yieldWakeCh()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-wake:
 		case <-t.C:
 		}
+
+		// Check for an active or newly released manual yield (POST/DELETE /engine/v1/yield).
+		s.minds.mu.Lock()
+		my := s.minds.manualYield
+		var (
+			hasManual  bool
+			myReleased bool
+			myActive   bool
+			myMinds    []string
+			myCards    []gpusense.Adapter
+			myBase     map[int]int
+			myMemBase  int
+			myReason   string
+			myStart    time.Time
+		)
+		if my != nil {
+			hasManual = true
+			myReleased = my.released
+			myActive = my.active(time.Now())
+			myMinds = append([]string(nil), my.minds...)
+			myCards = append([]gpusense.Adapter(nil), my.cards...)
+			if my.base != nil {
+				myBase = map[int]int{}
+				for k, v := range my.base {
+					myBase[k] = v
+				}
+			}
+			myMemBase = my.memBase
+			myReason = my.reason
+			myStart = my.startedAt
+			if myReleased || !myActive {
+				s.minds.manualYield = nil
+			}
+		}
+		s.minds.mu.Unlock()
+
+		if hasManual {
+			if len(myMinds) > 0 {
+				away = mergeNames(away, myMinds)
+			}
+			if len(cards) == 0 && len(myCards) > 0 {
+				cards = myCards
+			}
+			if base == nil && myBase != nil {
+				base, memBase = myBase, myMemBase
+			}
+			if held == nil && base != nil {
+				held = base
+			}
+			if myReason != "" {
+				reason = myReason
+			}
+			if yieldedAt.IsZero() && !myStart.IsZero() {
+				yieldedAt = myStart
+			}
+
+			if myActive {
+				// Still inside the manual hold window (or watched PID is alive).
+				since, waitMove, said = time.Time{}, false, ""
+				continue
+			}
+
+			if myReleased {
+				// Caller explicitly released the manual yield: restore immediately
+				// without waiting for the auto-yield steady timer.
+				if len(away) == 0 {
+					away, base, strikes = nil, nil, 0
+					s.setMindsAway(false)
+					continue
+				}
+				s.logf("yield (minds): manual yield released (%s); laying %s again", reason, strings.Join(away, ", "))
+				var left []string
+				for _, n := range away {
+					if _, err := s.StartMind(ctx, MindAsk{Name: n}); err != nil {
+						s.logf("yield (minds): %s not laid after release: %v", n, err)
+						left = append(left, n)
+					}
+				}
+				if len(left) > 0 {
+					away, since, waitMove, said = left, time.Time{}, true, ""
+					s.logf("yield (minds): %s wait for the readings to move", strings.Join(left, ", "))
+					continue
+				}
+				away, base, strikes, since, waitMove, requireGone, said = nil, nil, 0, time.Time{}, false, false, ""
+				s.setMindsAway(false)
+				continue
+			}
+
+			// Manual hold expired (or watched PID exited): hand off to card watch.
+			// Keep requireGone=true so a paused game holding steady VRAM never
+			// causes minds to reload beside it mid-session.
+			if len(away) == 0 {
+				// No minds were running when YieldNow was called; release away flag
+				// once the card has no elevated newcomer VRAM.
+				if len(cards) == 0 || base == nil {
+					away, base, strikes, requireGone = nil, nil, 0, false
+					s.setMindsAway(false)
+					continue
+				}
+				r := s.readMindYield(ctx, o, cards)
+				if !r.ok || within(r.others, base, floor/2) {
+					s.logf("yield (minds): manual hold over (%s); card clear", reason)
+					away, base, strikes, requireGone = nil, nil, 0, false
+					s.setMindsAway(false)
+					continue
+				}
+				s.logf("yield (minds): manual hold over (%s); another program holds the card (%s), staying away", reason, r)
+				away = []string{} // non-nil empty slice keeps away watch active until card clears
+			} else {
+				s.logf("yield (minds): manual hold over (%s); handing off %s to card watch", reason, strings.Join(away, ", "))
+			}
+			since, waitMove, requireGone, said = time.Time{}, false, true, ""
+		}
+
 		if away == nil {
 			ready, running := s.mindsReady()
 			if len(running) == 0 || !ready {
@@ -291,7 +747,7 @@ func (s *Supervisor) mindYieldLoop() {
 		if !still {
 			held, waitMove = r.others, false // the readings moved: steady is counted again from here
 		}
-		if !gone && (!still || waitMove) {
+		if !gone && (requireGone || !still || waitMove) {
 			since = time.Time{}
 			continue
 		}
@@ -327,7 +783,7 @@ func (s *Supervisor) mindYieldLoop() {
 			continue
 		}
 		s.logf("yield (minds): %s laid again %.1f s after the way was clear", strings.Join(away, ", "), time.Since(since).Seconds()-steady.Seconds())
-		away, base, strikes = nil, nil, 0
+		away, base, strikes, requireGone = nil, nil, 0, false
 		s.setMindsAway(false)
 	}
 }

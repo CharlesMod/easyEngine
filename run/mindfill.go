@@ -360,7 +360,7 @@ func (s *Supervisor) roomEvent(freed bool) {
 		s.minds.slotCeil = nil
 		s.minds.roomSeq++
 	}
-	if s.minds.noGrow {
+	if s.minds.noGrow || s.minds.away {
 		s.minds.mu.Unlock()
 		return
 	}
@@ -375,7 +375,7 @@ func (s *Supervisor) roomEvent(freed bool) {
 		for {
 			s.growMinds()
 			s.minds.mu.Lock()
-			if !s.minds.growAgain || s.minds.noGrow {
+			if !s.minds.growAgain || s.minds.noGrow || s.minds.away {
 				s.minds.growing, s.minds.growAgain = false, false
 				s.minds.mu.Unlock()
 				return

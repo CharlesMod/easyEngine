@@ -64,6 +64,8 @@ func usage() {
   easy-engine probe
   easy-engine plan    [--profile F]
   easy-engine gpu     [--profile F] [--host-pid N] [--json]
+  easy-engine yield   [--hold D] [--pid N] [--reason TEXT] [--no-save] [--release | --status] [--url URL] [-- CMD...]
+                        force an immediate GPU yield (wait until VRAM is free); with -- CMD..., hold until CMD exits
   easy-engine yield-look   (once, as JSON: what the yield sees on this machine)
   easy-engine install (--model ID | --backend-only) [--backend ID] [--yes]
   easy-engine import  PATH
@@ -115,6 +117,8 @@ func realMain() int {
 		code = cmdPlan(args)
 	case "gpu":
 		code = cmdGPU(args)
+	case "yield":
+		code = cmdYield(args)
 	case "yield-look":
 		code = cmdYieldLook()
 	case "install":

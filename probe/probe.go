@@ -22,8 +22,9 @@ type GPU struct {
 	VRAMTotalMiB  int    `json:"vram_total_mib"`
 	VRAMUsedMiB   int    `json:"vram_used_mib"` // all processes, ours included
 	UnifiedMemory bool   `json:"unified_memory"`
-	Source        string `json:"source"`           // nvidia-smi | sysfs | sysctl | llama-list-devices | wmi
-	Driver        string `json:"driver,omitempty"` // NVIDIA driver version from nvidia-smi ("580.95.05"); empty when not read
+	Source        string `json:"source"`                // nvidia-smi | sysfs | sysctl | llama-list-devices | wmi
+	Driver        string `json:"driver,omitempty"`      // NVIDIA driver version from nvidia-smi ("580.95.05"); empty when not read
+	ComputeCap    string `json:"compute_cap,omitempty"` // NVIDIA CUDA compute capability ("6.0", "6.1", "12.0"); empty when not read
 
 	sysfsPath string // unexported: lets Others re-read live use
 }
@@ -90,6 +91,14 @@ func ProbeWith(ctx context.Context, s Sources) (Hardware, error) {
 				}
 			}
 		}
+		if cc, err := s.Run(ctx, "nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"); err == nil {
+			lines := nonEmptyLines(string(cc))
+			for i := range gs {
+				if i < len(lines) {
+					gs[i].ComputeCap = lines[i]
+				}
+			}
+		}
 		hw.GPUs = append(hw.GPUs, gs...)
 	}
 	switch goos {
@@ -150,6 +159,16 @@ func firstLine(s string) string {
 		}
 	}
 	return ""
+}
+
+func nonEmptyLines(s string) []string {
+	var out []string
+	for _, l := range strings.Split(s, "\n") {
+		if l = strings.TrimSpace(l); l != "" {
+			out = append(out, l)
+		}
+	}
+	return out
 }
 
 func atoiMiB(s string) int {

@@ -122,12 +122,16 @@ func (a *MindAsk) settle() {
 		a.mtp = a.mtp || t == "draft-mtp"
 	}
 	a.mtp = a.mtp && a.Draft == ""
-	a.ub, a.draftK, a.draftV = 512, "f16", "f16"
+	a.ub, a.nCpuMoe, a.draftK, a.draftV = 512, 0, "f16", "f16"
 	for i := 0; i+1 < len(a.Args); i++ {
 		switch a.Args[i] {
 		case "-ub", "--ubatch-size":
 			if n, err := strconv.Atoi(a.Args[i+1]); err == nil && n > 0 {
 				a.ub = n
+			}
+		case "-ncmoe", "--n-cpu-moe":
+			if n, err := strconv.Atoi(a.Args[i+1]); err == nil && n > 0 {
+				a.nCpuMoe = n
 			}
 		case "-ctkd", "--cache-type-k-draft":
 			a.draftK = a.Args[i+1]
@@ -135,6 +139,25 @@ func (a *MindAsk) settle() {
 			a.draftV = a.Args[i+1]
 		}
 	}
+}
+
+// moeOffloadSeed subtracts the expert VRAM moved to host RAM when a mind explicitly passes
+// --n-cpu-moe N in its Args, so unmeasured first-boot sizing matches what llama-server allocates.
+func moeOffloadSeed(fp fit.Footprint, a FitAsk) fit.Footprint {
+	if a.nCpuMoe <= 0 || !fp.MoE || fp.ExpertLayers <= 0 || fp.ExpertMiBPerLayer <= 0 {
+		return fp
+	}
+	moved := min(a.nCpuMoe, fp.ExpertLayers)
+	saved := float64(moved) * fp.ExpertMiBPerLayer
+	sched := fp.MoESchedMiB
+	if sched <= 0 {
+		sched = 180
+	}
+	fp.FixedMiB = max(0, fp.FixedMiB-saved+sched)
+	if fp.WeightsMiB > 0 {
+		fp.WeightsMiB = max(0, fp.WeightsMiB-saved)
+	}
+	return fp
 }
 
 // mtpSeed adds to a footprint what a model with its own MTP head (draft-mtp, no drafter file)

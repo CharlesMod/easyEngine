@@ -119,9 +119,10 @@ type FitAsk struct {
 	// re-formed): it is not counted as another's.
 	CreditMiB int `json:"-"`
 	// what a mind adds to the footprint (run/mindfill.go): its MTP head's draft context, the draft's
-	// cache types and the -ub it is laid with
+	// cache types, the -ub it is laid with, and any explicit --n-cpu-moe offload count
 	mtp            bool
 	ub             int
+	nCpuMoe        int
 	draftK, draftV string
 }
 
@@ -222,6 +223,7 @@ func (s *Supervisor) Fit(ctx context.Context, a FitAsk) (FitAnswer, error) {
 		return FitAnswer{}, err
 	}
 	fp = s.mtpSeed(fp, path, a)
+	fp = moeOffloadSeed(fp, a)
 	_, sums, idx, err := s.cardsNow(ctx)
 	if err != nil {
 		return FitAnswer{}, err
@@ -254,7 +256,7 @@ func (s *Supervisor) Fit(ctx context.Context, a FitAsk) (FitAnswer, error) {
 		}
 	}
 	for _, set := range sets {
-		cf := s.fitOn(fp, fitWants(a), set, room, path)
+		cf := s.fitOn(fp, fitWants(a), set, room, path, a.nCpuMoe)
 		if len(set) == 1 {
 			ans.Alone = append(ans.Alone, cf)
 		} else {
@@ -266,7 +268,7 @@ func (s *Supervisor) Fit(ctx context.Context, a FitAsk) (FitAnswer, error) {
 }
 
 // fitOn judges fp under w on the cards of set.
-func (s *Supervisor) fitOn(fp fit.Footprint, w fit.Wants, set []int, room func(int) (fit.Room, bool), path string) CardFit {
+func (s *Supervisor) fitOn(fp fit.Footprint, w fit.Wants, set []int, room func(int) (fit.Room, bool), path string, explicitNCpuMoe int) CardFit {
 	cf := CardFit{Cards: append([]int(nil), set...)}
 	var rooms []fit.Room
 	for _, i := range set {
@@ -298,6 +300,15 @@ func (s *Supervisor) fitOn(fp fit.Footprint, w fit.Wants, set []int, room func(i
 	}
 	cf.Source = strings.TrimPrefix(cf.Source+fmt.Sprintf("; card %d MiB, others %d, host reserve %d, margin %d", rooms[0].VRAMTotal, rooms[0].Others, rooms[0].GameReserve, marginOf(rooms[0])), "; ")
 	cs, err := fit.ChooseCards(fp, rooms, set, w)
+	if err != nil && errors.Is(err, fit.ErrTooBig) && len(set) == 1 && fp.MoE && w.Whole && explicitNCpuMoe == 0 {
+		// Single-card MoE that does not fit whole: let fit.Choose offload only the minimum
+		// expert layers via --n-cpu-moe while keeping all dense/attention layers and KV on GPU.
+		wMoe := w
+		wMoe.Whole = false
+		if cand, cerr := fit.ChooseCards(fp, rooms, set, wMoe); cerr == nil && !cand.CPUOnly && cand.CPULayers == 0 {
+			cs, err = cand, nil
+		}
+	}
 	if err == nil && key != "" {
 		s.mu.Lock()
 		cs.Shape = s.st.Book.Mark(key, cs.Shape)

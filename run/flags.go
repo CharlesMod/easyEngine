@@ -92,6 +92,10 @@ func BuildArgs(model string, shape fit.Shape, host string, port int, alias strin
 			dropped = append(dropped, g[0])
 		}
 	}
+	batchSize := 4096
+	if shape.CtxPerSlot > 0 && shape.CtxPerSlot < batchSize {
+		batchSize = max(512, shape.CtxPerSlot)
+	}
 	fixed := [][]string{
 		{"--no-kv-unified"}, {"-fa", "on"}, {"--jinja"}, {"--reasoning", "off"}, {"--cache-reuse", "256"},
 		{"--metrics"}, {"--slots"},
@@ -128,6 +132,17 @@ func BuildArgs(model string, shape fit.Shape, host string, port int, alias strin
 			}
 		}
 	}
+	// Performance defaults: emitted whenever the build supports them, silently omitted otherwise
+	// (never reported as dropped warnings on older or stock builds).
+	if has(known, "-b", "--batch-size") {
+		args = append(args, "-b", strconv.Itoa(batchSize))
+	}
+	if has(known, "-ub", "--ubatch-size") {
+		args = append(args, "-ub", "512")
+	}
+	if known != nil && known["--layered-prefill"] {
+		args = append(args, "--layered-prefill")
+	}
 	if official != nil {
 		sa, sd := SamplerArgs(*official, known)
 		args = append(args, sa...)
@@ -150,6 +165,121 @@ func longName(f string) string {
 		return "--cache-type-v"
 	}
 	return f
+}
+
+// helpSupportsTensorSplit reports whether llama-server's --split-mode accepts "tensor".
+func helpSupportsTensorSplit(h *Help) bool {
+	if h == nil {
+		return false
+	}
+	for _, key := range []string{"--split-mode", "-sm"} {
+		if strings.Contains(strings.ToLower(h.Placeholder[key]), "tensor") {
+			return true
+		}
+	}
+	return false
+}
+
+// balancedCardShares reports whether multi-GPU card budgets are balanced enough for
+// --split-mode tensor (which shards tensors evenly across devices rather than by --tensor-split).
+func balancedCardShares(cards []fit.CardShare) bool {
+	if len(cards) <= 1 {
+		return false
+	}
+	minS, maxS := cards[0].Share, cards[0].Share
+	for _, c := range cards[1:] {
+		if c.Share < minS {
+			minS = c.Share
+		}
+		if c.Share > maxS {
+			maxS = c.Share
+		}
+	}
+	return minS > 0 && maxS > 0 && minS/maxS >= 0.80
+}
+
+// mindCardArgs renders the card-placement flags for a mind. Multi-GPU balanced splits default
+// to --split-mode tensor whenever the llama-server build supports it (delivering ~5x prefill
+// and +60% decode over layer split on dual Pascal/modern GPUs); asymmetric cards or older builds
+// fall back to fit.CardsArgs's --split-mode layer --tensor-split.
+func mindCardArgs(shape fit.CardsShape, h *Help) []string {
+	if len(shape.Cards) > 1 && helpSupportsTensorSplit(h) && balancedCardShares(shape.Cards) {
+		return []string{"--split-mode", "tensor", "--main-gpu", "0"}
+	}
+	return fit.CardsArgs(shape)[len(fit.Args(shape.Shape)):]
+}
+
+// sameFlagName reports whether a and b refer to the same llama-server flag (including short/long
+// aliases and positive/negative boolean pairs like --layered-prefill / --no-layered-prefill).
+func sameFlagName(a, b string, h *Help) bool {
+	na, nb := normFlag(a), normFlag(b)
+	if na == nb {
+		return true
+	}
+	canonical := func(n string) string {
+		switch n {
+		case "-b", "--batch-size":
+			return "--batch-size"
+		case "-ub", "--ubatch-size":
+			return "--ubatch-size"
+		case "-sm", "--split-mode":
+			return "--split-mode"
+		case "-ts", "--tensor-split":
+			return "--tensor-split"
+		case "-ncmoe", "--n-cpu-moe":
+			return "--n-cpu-moe"
+		case "--layered-prefill", "--no-layered-prefill", "-lp":
+			return "--layered-prefill"
+		case "-fa", "--flash-attn":
+			return "--flash-attn"
+		case "-t", "--threads":
+			return "--threads"
+		}
+		return n
+	}
+	if canonical(na) == canonical(nb) {
+		return true
+	}
+	if h != nil {
+		for _, x := range h.Groups[a] {
+			if normFlag(x) == nb {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// mergeMindArgs appends a mind's explicit extra args after engine defaults, stripping any
+// conflicting engine default so explicit overrides win without duplicate-flag warnings.
+func mergeMindArgs(base, extra []string, h *Help) []string {
+	if len(extra) == 0 {
+		return base
+	}
+	eg := group(extra)
+	dropTensorSplit := false
+	for _, o := range eg {
+		if sameFlagName(o[0], "--split-mode", h) && len(o) >= 2 && (o[1] == "tensor" || o[1] == "none") {
+			dropTensorSplit = true
+		}
+	}
+	var out []string
+	for _, g := range group(base) {
+		drop := false
+		if dropTensorSplit && sameFlagName(g[0], "--tensor-split", h) {
+			drop = true
+		}
+		for _, o := range eg {
+			if sameFlagName(g[0], o[0], h) {
+				drop = true
+				break
+			}
+		}
+		if !drop {
+			out = append(out, g...)
+		}
+	}
+	return append(out, extra...)
 }
 
 var (

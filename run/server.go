@@ -366,6 +366,12 @@ func (s *Supervisor) launchOnce(ctx context.Context, lc loadCtx, shape fit.Shape
 	pin := resolvePin(lc.in.bin, plan.AccelOf(lc.in.backend), lc.sum, s.cfg.ExtraEnv, known)
 	args = append(args, pin.Args...)
 	env := append(append([]string{}, s.cfg.ExtraEnv...), pin.Env...)
+	if lc.hasG {
+		if acc := GPUAccel(lc.gpu, plan.AccelOf(lc.in.backend), env); len(acc.Env) > 0 {
+			env = append(env, acc.Env...)
+			s.logf("accel: %s", acc.Note)
+		}
+	}
 	s.mu.Lock()
 	s.device = &pin
 	if pin.Adapter >= 0 {

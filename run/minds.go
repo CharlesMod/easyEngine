@@ -22,6 +22,8 @@ import (
 	"github.com/CharlesMod/easyEngine/core/gguf"
 	"github.com/CharlesMod/easyEngine/host"
 	"github.com/CharlesMod/easyEngine/lifecycle"
+	"github.com/CharlesMod/easyEngine/plan"
+	"github.com/CharlesMod/easyEngine/probe"
 	"github.com/CharlesMod/easyEngine/probe/gpusense"
 )
 
@@ -733,7 +735,11 @@ func (s *Supervisor) startMind(ctx context.Context, a MindAsk) (Mind, error) {
 		return Mind{}, err
 	}
 	shape := *cf.Shape
-	known := knownFlags(bin, s.cfg.ExtraEnv)
+	help := helpOf(bin, s.cfg.ExtraEnv)
+	var known map[string]bool
+	if help != nil {
+		known = help.Flags
+	}
 	mark("flags")
 	// the catalogue model the file is, by its name: its official sampler at launch, its profiles per call
 	var notes []string
@@ -768,7 +774,7 @@ func (s *Supervisor) startMind(ctx context.Context, a MindAsk) (Mind, error) {
 		notes = append(notes, "no catalogue model matches the file's name: no sampler at launch, X-Easy-Sampler passes through")
 	}
 	args, _ := BuildArgs(ans.Path, shape.Shape, "127.0.0.1", port, a.Name, known, official)
-	args = append(args, fit.CardsArgs(shape)[len(fit.Args(shape.Shape)):]...)
+	args = append(args, mindCardArgs(shape, help)...)
 	var spec []string
 	for _, t := range a.Spec {
 		if t == "draft-mtp" && a.Draft == "" && !hasMTP(ans.Path) {
@@ -807,7 +813,7 @@ func (s *Supervisor) startMind(ctx context.Context, a MindAsk) (Mind, error) {
 	if a.Threads > 0 {
 		args = append(args, "-t", fmt.Sprint(a.Threads))
 	}
-	args = append(args, a.Args...)
+	args = mergeMindArgs(args, a.Args, help)
 	launchBin, numaNode := bin, -1
 	if a.NUMA {
 		if ad, ok := adapterOf(pic.Adapters, a.Cards[0]); ok {
@@ -828,6 +834,21 @@ func (s *Supervisor) startMind(ctx context.Context, a MindAsk) (Mind, error) {
 	env := append([]string{}, s.cfg.ExtraEnv...)
 	if !metal {
 		env = append(env, "CUDA_DEVICE_ORDER=PCI_BUS_ID", "CUDA_VISIBLE_DEVICES="+strings.Join(uuids, ","))
+		if ad, ok := adapterOf(pic.Adapters, a.Cards[0]); ok {
+			g := probe.GPU{Index: ad.Index, Vendor: ad.Vendor, Name: ad.Name}
+			if hw, herr := s.Hardware(ctx, false); herr == nil {
+				for _, hg := range hw.GPUs {
+					if hg.Index == ad.Index && hg.ComputeCap != "" {
+						g.ComputeCap = hg.ComputeCap
+						break
+					}
+				}
+			}
+			if acc := GPUAccel(g, plan.AccelOf(s.backendNow()), env); len(acc.Env) > 0 {
+				env = append(env, acc.Env...)
+				s.logf("mind %s: accel: %s", a.Name, acc.Note)
+			}
+		}
 	}
 	logPath := filepath.Join(s.dir, "logs", "mind-"+a.Name+".log")
 	os.MkdirAll(filepath.Dir(logPath), 0o755)

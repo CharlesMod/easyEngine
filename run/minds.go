@@ -193,6 +193,7 @@ type mindRun struct {
 	oom      bool        // it ended with an out-of-memory line
 	tried    uint64      // roomSeq+1 of the room a growth last looked at
 	holding  int         // attach and detach calls under way (not calls in the air): a sleeping mind stays up for them
+	park     *mindPark   // named context KV parking state (mindpark.go)
 }
 
 type mindReg struct {

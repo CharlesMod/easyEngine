@@ -202,6 +202,8 @@ func (a *API) mindOnce(w http.ResponseWriter, r *http.Request, name, path string
 	r2.Header.Del(ClientHeader) // the engine's word, not the model server's
 	prio := run.PriorityOf(r2.Header)
 	r2.Header.Del(run.PriorityHeader)
+	ctxKey := strings.TrimSpace(r2.Header.Get(run.ContextKeyHeader))
+	r2.Header.Del(run.ContextKeyHeader)
 	if len(att) > 64 {
 		att = "-"
 	}
@@ -215,7 +217,8 @@ func (a *API) mindOnce(w http.ResponseWriter, r *http.Request, name, path string
 		if !ok {
 			return
 		}
-		release, again, ok := a.S.MindAdmit(r2.Context(), name, prio, askedSlot(r2), run.EstimateTokens(body))
+		asked := askedSlot(r2)
+		release, again, ok := a.S.MindAdmit(r2.Context(), name, prio, asked, run.EstimateTokens(body))
 		if again {
 			o.again = true
 			return
@@ -224,6 +227,18 @@ func (a *API) mindOnce(w http.ResponseWriter, r *http.Request, name, path string
 			return // the caller left while it waited
 		}
 		defer release()
+		if ctxKey != "" {
+			chosenSlot, ctxState, releaseCtx := a.S.MindPrepareContext(r2.Context(), name, ctxKey, asked)
+			defer releaseCtx()
+			if ctxState != "" {
+				w.Header().Set(run.ContextStateHeader, ctxState)
+			}
+			if chosenSlot >= 0 && asked < 0 {
+				if patched, err := injectIDSlot(r2, chosenSlot); err == nil && patched {
+					slot = chosenSlot
+				}
+			}
+		}
 		r2.Header.Del("Accept-Encoding") // a compressed reply could not be read for its timings
 		tap := a.tapHealth(nil, name, client, slot)
 		p.ModifyResponse = func(resp *http.Response) error {
@@ -313,4 +328,31 @@ func (a *API) mindSampler(w http.ResponseWriter, r *http.Request, name string) b
 	r.Header.Set("Content-Length", strconv.Itoa(len(body)))
 	r.TransferEncoding = nil
 	return true
+}
+
+func injectIDSlot(r *http.Request, slot int) (bool, error) {
+	if r == nil || r.Body == nil || slot < 0 {
+		return false, nil
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxSamplerBody))
+	r.Body.Close()
+	if err != nil {
+		return false, err
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
+		r.Body = io.NopCloser(bytes.NewReader(raw))
+		return false, nil
+	}
+	obj["id_slot"] = json.RawMessage(strconv.Itoa(slot))
+	out, err := json.Marshal(obj)
+	if err != nil {
+		r.Body = io.NopCloser(bytes.NewReader(raw))
+		return false, err
+	}
+	r.Body = io.NopCloser(bytes.NewReader(out))
+	r.ContentLength = int64(len(out))
+	r.Header.Set("Content-Length", strconv.Itoa(len(out)))
+	r.TransferEncoding = nil
+	return true, nil
 }

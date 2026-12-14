@@ -24,11 +24,19 @@ type GPU struct {
 	UnifiedMemory bool   `json:"unified_memory"`
 	Source        string `json:"source"`                // nvidia-smi | sysfs | sysctl | llama-list-devices | wmi
 	Driver        string  `json:"driver,omitempty"`       // NVIDIA driver version from nvidia-smi ("580.95.05"); empty when not read
-	ComputeCap    string  `json:"compute_cap,omitempty"`  // NVIDIA CUDA compute capability ("6.0", "6.1", "12.0"); empty when not read
-	PeakBWGbps    float64 `json:"peak_bw_gbps,omitempty"` // nominal peak memory bandwidth (GB/s); 0 unknown
-	MemUtilPct    *int    `json:"mem_util_pct,omitempty"` // memory controller utilization (%) from nvidia-smi; nil unknown
-	PCIeGen       int     `json:"pcie_gen,omitempty"`     // current PCIe link generation (1..5); 0 unknown
-	PCIeWidth     int     `json:"pcie_width,omitempty"`   // current PCIe link width (e.g. 8, 16); 0 unknown
+	ComputeCap     string           `json:"compute_cap,omitempty"`     // NVIDIA CUDA compute capability ("6.0", "6.1", "12.0"); empty when not read
+	PeakBWGbps     float64          `json:"peak_bw_gbps,omitempty"`    // peak memory bandwidth (GB/s), live from bus*clock or nominal table; 0 unknown
+	MemBusWidth    int              `json:"mem_bus_width,omitempty"`   // hardware memory bus width in bits (e.g. 256, 384, 4096); 0 unknown
+	MaxMemClockMHz int              `json:"max_mem_clock_mhz,omitempty"` // max memory clock in MHz; 0 unknown
+	MemUtilPct     *int             `json:"mem_util_pct,omitempty"`    // memory controller utilization (%) from nvidia-smi; nil unknown
+	PCIeGen        int              `json:"pcie_gen,omitempty"`        // current PCIe link generation (1..5); 0 unknown
+	PCIeWidth      int              `json:"pcie_width,omitempty"`      // current PCIe link width (e.g. 8, 16); 0 unknown
+	PCIeMaxGen     int              `json:"pcie_max_gen,omitempty"`    // max PCIe link generation (handles idle ASPM downclocking); 0 unknown
+	PCIeMaxWidth   int              `json:"pcie_max_width,omitempty"`  // max PCIe link width; 0 unknown
+	PCIeBWGbps     float64          `json:"pcie_bw_gbps,omitempty"`    // effective unidirectional PCIe payload bandwidth (GB/s); 0 unknown
+	PCIBusID       string           `json:"pci_bus_id,omitempty"`      // normalized PCI bus address ("0000:01:00.0"); empty unknown
+	NUMANode       *int             `json:"numa_node,omitempty"`       // Linux PCI NUMA node (0, 1, ... or -1 on single-socket); nil unknown
+	Capabilities   *GPUCapabilities `json:"capabilities,omitempty"`    // derived hardware traits (FP16, DP4A, Tensor Cores, CUDA graphs, PDL)
 
 	sysfsPath string // unexported: lets Others re-read live use
 }
@@ -103,8 +111,36 @@ func ProbeWith(ctx context.Context, s Sources) (Hardware, error) {
 				}
 			}
 		}
-		if tl, err := s.Run(ctx, "nvidia-smi", "--query-gpu=utilization.memory,pcie.link.gen.current,pcie.link.width.current", "--format=csv,noheader,nounits"); err == nil {
+		if tl, err := s.Run(ctx, "nvidia-smi", "--query-gpu=utilization.memory,pcie.link.gen.current,pcie.link.width.current,pcie.link.gen.max,pcie.link.width.max,clocks.max.memory,pci.bus_id", "--format=csv,noheader,nounits"); err == nil {
 			applyNvidiaTelemetry(gs, string(tl))
+		} else if tl, err := s.Run(ctx, "nvidia-smi", "--query-gpu=utilization.memory,pcie.link.gen.current,pcie.link.width.current", "--format=csv,noheader,nounits"); err == nil {
+			applyNvidiaTelemetry(gs, string(tl))
+		}
+		if _, isOS := s.(OSSources); isOS {
+			if specs := nvmlMemorySpecs(); len(specs) > 0 {
+				for i := range gs {
+					if idx := gs[i].Index; idx >= 0 && idx < len(specs) {
+						if specs[idx].BusWidthBits > 0 {
+							gs[i].MemBusWidth = specs[idx].BusWidthBits
+						}
+						if gs[i].MaxMemClockMHz == 0 && specs[idx].MaxMemClockMHz > 0 {
+							gs[i].MaxMemClockMHz = specs[idx].MaxMemClockMHz
+						}
+					}
+				}
+			}
+		}
+		if goos == "linux" {
+			for i := range gs {
+				if gs[i].PCIBusID != "" {
+					if b, err := s.ReadFile("/sys/bus/pci/devices/" + gs[i].PCIBusID + "/numa_node"); err == nil {
+						if n, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil {
+							v := n
+							gs[i].NUMANode = &v
+						}
+					}
+				}
+			}
 		}
 		hw.GPUs = append(hw.GPUs, gs...)
 	}
@@ -123,9 +159,16 @@ func ProbeWith(ctx context.Context, s Sources) (Hardware, error) {
 		if hw.GPUs[i].Source != "nvidia-smi" { // nvidia-smi's own index is what -i takes
 			hw.GPUs[i].Index = i
 		}
-		if hw.GPUs[i].PeakBWGbps == 0 {
+		if live := LivePeakBandwidthGBs(hw.GPUs[i].MemBusWidth, hw.GPUs[i].MaxMemClockMHz); live > 0 {
+			hw.GPUs[i].PeakBWGbps = live
+		} else if hw.GPUs[i].PeakBWGbps == 0 {
 			hw.GPUs[i].PeakBWGbps = PeakBandwidthGBs(hw.GPUs[i].Name)
 		}
+		if pbw := PCIeBandwidthGBs(EffectivePCIeGen(hw.GPUs[i]), EffectivePCIeWidth(hw.GPUs[i])); pbw > 0 {
+			hw.GPUs[i].PCIeBWGbps = pbw
+		}
+		caps := DeriveCapabilities(hw.GPUs[i])
+		hw.GPUs[i].Capabilities = &caps
 	}
 	if hw.RAMTotalMiB == 0 && hw.CPUName == "" && len(hw.GPUs) == 0 {
 		return hw, fmt.Errorf("probe: nothing readable: %w", errors.Join(errs...))
@@ -161,7 +204,8 @@ func ParseNvidiaSMI(out string) []GPU {
 	return gs
 }
 
-// applyNvidiaTelemetry parses `--query-gpu=utilization.memory,pcie.link.gen.current,pcie.link.width.current --format=csv,noheader,nounits`.
+// applyNvidiaTelemetry parses 3-column (`utilization.memory,pcie.link.gen.current,pcie.link.width.current`)
+// or 7-column (`...,pcie.link.gen.max,pcie.link.width.max,clocks.max.memory,pci.bus_id`) nvidia-smi output.
 func applyNvidiaTelemetry(gs []GPU, out string) {
 	lines := nonEmptyLines(out)
 	for i := range gs {
@@ -182,7 +226,31 @@ func applyNvidiaTelemetry(gs []GPU, out string) {
 		if w, err := strconv.Atoi(strings.TrimSpace(f[2])); err == nil && w > 0 {
 			gs[i].PCIeWidth = w
 		}
+		if len(f) >= 5 {
+			if mg, err := strconv.Atoi(strings.TrimSpace(f[3])); err == nil && mg > 0 {
+				gs[i].PCIeMaxGen = mg
+			}
+			if mw, err := strconv.Atoi(strings.TrimSpace(f[4])); err == nil && mw > 0 {
+				gs[i].PCIeMaxWidth = mw
+			}
+		}
+		if len(f) >= 6 {
+			if clk, err := strconv.Atoi(strings.TrimSpace(f[5])); err == nil && clk > 0 {
+				gs[i].MaxMemClockMHz = clk
+			}
+		}
+		if len(f) >= 7 {
+			gs[i].PCIBusID = normPCIBusID(f[6])
+		}
 	}
+}
+
+func normPCIBusID(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if len(s) == 16 && strings.HasPrefix(s, "00000000:") {
+		return s[4:]
+	}
+	return s
 }
 
 // firstLine is the first non-empty line of s, trimmed.

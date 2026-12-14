@@ -21,7 +21,8 @@ func TestClassifyGPU(t *testing.T) {
 		{"gtx1080-name", probe.GPU{Vendor: "nvidia", Name: "NVIDIA GeForce GTX 1080 Ti"}, GPUFamilyPascalDP4A},
 		{"p100-cc", probe.GPU{Vendor: "nvidia", Name: "Tesla P100-PCIE-16GB", ComputeCap: "6.0"}, GPUFamilyPascalFP16},
 		{"p100-name", probe.GPU{Vendor: "nvidia", Name: "Tesla P100-PCIE-16GB"}, GPUFamilyPascalFP16},
-		{"rtx4090-other", probe.GPU{Vendor: "nvidia", Name: "NVIDIA GeForce RTX 4090", ComputeCap: "8.9"}, GPUFamilyOther},
+		{"rtx4090-modern", probe.GPU{Vendor: "nvidia", Name: "NVIDIA GeForce RTX 4090", ComputeCap: "8.9"}, GPUFamilyCUDAModern},
+		{"h100-hopper", probe.GPU{Vendor: "nvidia", Name: "NVIDIA H100", ComputeCap: "9.0"}, GPUFamilyHopper},
 		{"amd-other", probe.GPU{Vendor: "amd", Name: "Radeon RX 7900 XTX"}, GPUFamilyOther},
 	}
 	for _, tc := range cases {

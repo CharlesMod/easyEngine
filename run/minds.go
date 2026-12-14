@@ -807,31 +807,56 @@ func (s *Supervisor) startMind(ctx context.Context, a MindAsk) (Mind, error) {
 		notes = append(notes, "no catalogue model matches the file's name: no sampler at launch, X-Easy-Sampler passes through")
 	}
 	var primaryGPU probe.GPU
+	var activeGPUs []probe.GPU
 	var hasPrimaryGPU bool
 	if !metal {
-		if ad, ok := adapterOf(pic.Adapters, a.Cards[0]); ok {
-			primaryGPU = probe.GPU{Index: ad.Index, Vendor: ad.Vendor, Name: ad.Name}
-			if hw, herr := s.Hardware(ctx, false); herr == nil {
-				for _, hg := range hw.GPUs {
-					if hg.Index == ad.Index && hg.ComputeCap != "" {
-						primaryGPU.ComputeCap = hg.ComputeCap
-						break
+		hw, herr := s.Hardware(ctx, false)
+		for idxPos, cid := range a.Cards {
+			if ad, ok := adapterOf(pic.Adapters, cid); ok {
+				g := probe.GPU{Index: ad.Index, Vendor: ad.Vendor, Name: ad.Name, VRAMTotalMiB: ad.DedicatedMiB, PeakBWGbps: probe.PeakBandwidthGBs(ad.Name)}
+				if herr == nil {
+					for _, hg := range hw.GPUs {
+						if hg.Index == ad.Index {
+							g = hg
+							break
+						}
 					}
 				}
+				activeGPUs = append(activeGPUs, g)
+				if idxPos == 0 {
+					primaryGPU = g
+					hasPrimaryGPU = true
+				}
 			}
-			hasPrimaryGPU = true
 		}
-	}
-	fam := GPUFamilyOther
-	if hasPrimaryGPU && plan.AccelOf(s.backendNow()) == "cuda" {
-		fam = ClassifyGPU(primaryGPU)
 	}
 	headroomMiB := max(0, cf.FreeMiB-shape.VRAMMiB)
 	args, _ := BuildArgs(ans.Path, shape.Shape, "127.0.0.1", port, a.Name, known, official)
-	if fam != GPUFamilyOther {
-		args = withUBatch(args, RecommendedUBatch(fam, shape.CtxPerSlot, headroomMiB), known)
+	// Look up any empirically tuned winner for this exact (topology, backend, model) tuple.
+	var tuned TuneEntry
+	var hasTuned bool
+	if len(activeGPUs) > 0 {
+		topo := probe.AnalyzeTopology(activeGPUs)
+		if e, ok := LoadTuneStore(s.dir).Lookup(TuneKey{
+			TopoFingerprint: topo.Fingerprint,
+			BackendTag:      s.backendNow(),
+			ModelKey:        filepath.Base(ans.Path),
+		}); ok {
+			tuned, hasTuned = e, true
+		}
 	}
-	args = append(args, mindCardArgsFor(shape, help, a.SplitMode, fam, ans.moe)...)
+	if hasPrimaryGPU && plan.AccelOf(s.backendNow()) == "cuda" {
+		ub := RecommendedUBatchFor(primaryGPU, shape.CtxPerSlot, headroomMiB)
+		if hasTuned && tuned.UBatch > 0 {
+			ub = tuned.UBatch
+		}
+		args = withUBatch(args, ub, known)
+	}
+	splitChoice := a.SplitMode
+	if splitChoice == "" && hasTuned && tuned.SplitMode != "" {
+		splitChoice = tuned.SplitMode
+	}
+	args = append(args, mindCardArgsForGPUs(shape, help, splitChoice, activeGPUs, ans.moe)...)
 	var spec []string
 	for _, t := range a.Spec {
 		if t == "draft-mtp" && a.Draft == "" && !hasMTP(ans.Path) {
@@ -880,19 +905,28 @@ func (s *Supervisor) startMind(ctx context.Context, a MindAsk) (Mind, error) {
 	}
 	effSplit := effectiveSplitMode(args, help)
 	if !hasExplicitMoECache {
-		if mc := moeCacheArgs(a.MoECacheMiB, effectiveNCpuMoe(args, help), effSplit, headroomMiB, known); len(mc) > 0 {
+		wantMC := a.MoECacheMiB
+		if wantMC == 0 && hasTuned && tuned.MoECacheMiB != 0 {
+			wantMC = tuned.MoECacheMiB
+		}
+		if mc := moeCacheArgs(wantMC, effectiveNCpuMoe(args, help), effSplit, headroomMiB, known); len(mc) > 0 {
 			args = append(args, mc...)
 		}
 	}
 	var activePeakBW float64
-	if effSplit == "tensor" && len(a.Cards) > 1 {
-		for _, c := range a.Cards {
-			if ad, ok := adapterOf(pic.Adapters, c); ok {
-				activePeakBW += probe.PeakBandwidthGBs(ad.Name)
+	if effSplit == "tensor" && len(activeGPUs) > 1 {
+		for _, g := range activeGPUs {
+			bw := g.PeakBWGbps
+			if bw <= 0 {
+				bw = probe.PeakBandwidthGBs(g.Name)
 			}
+			activePeakBW += bw
 		}
 	} else if hasPrimaryGPU {
-		activePeakBW = probe.PeakBandwidthGBs(primaryGPU.Name)
+		activePeakBW = primaryGPU.PeakBWGbps
+		if activePeakBW <= 0 {
+			activePeakBW = probe.PeakBandwidthGBs(primaryGPU.Name)
+		}
 	}
 	launchBin, numaNode := bin, -1
 	if a.NUMA {

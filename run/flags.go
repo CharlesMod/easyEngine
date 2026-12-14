@@ -13,6 +13,7 @@ import (
 
 	"github.com/CharlesMod/easyEngine/catalog"
 	"github.com/CharlesMod/easyEngine/core/fit"
+	"github.com/CharlesMod/easyEngine/probe"
 )
 
 var helpCache sync.Map // bin path -> *Help (a help that could not be read is not kept: read again next time)
@@ -208,6 +209,15 @@ func mindCardArgs(shape fit.CardsShape, h *Help) []string {
 // mindCardArgsFor renders card-placement flags honoring an optional explicit splitMode
 // ("", "auto", "layer", or "tensor") and per-architecture defaults (e.g., layer split for MoE on sm_60).
 func mindCardArgsFor(shape fit.CardsShape, h *Help, splitMode string, fam GPUFamily, moe bool) []string {
+	return mindCardArgsWithPolicy(shape, h, splitMode, PreferLayerSplit(fam, moe))
+}
+
+// mindCardArgsForGPUs renders card-placement flags using probed GPU capabilities and topology.
+func mindCardArgsForGPUs(shape fit.CardsShape, h *Help, splitMode string, gpus []probe.GPU, moe bool) []string {
+	return mindCardArgsWithPolicy(shape, h, splitMode, PreferLayerSplitFor(gpus, moe))
+}
+
+func mindCardArgsWithPolicy(shape fit.CardsShape, h *Help, splitMode string, preferLayer bool) []string {
 	layerArgs := func() []string {
 		return fit.CardsArgs(shape)[len(fit.Args(shape.Shape)):]
 	}
@@ -223,7 +233,7 @@ func mindCardArgsFor(shape fit.CardsShape, h *Help, splitMode string, fam GPUFam
 		}
 		return layerArgs()
 	default: // "" or "auto"
-		if PreferLayerSplit(fam, moe) {
+		if preferLayer {
 			return layerArgs()
 		}
 		if helpSupportsTensorSplit(h) && balancedCardShares(shape.Cards) {
@@ -290,7 +300,7 @@ func effectiveNCpuMoe(args []string, h *Help) int {
 // moeCacheArgs returns --moe-cache-mib flags for partial-offload MoE runs (nCpuMoe > 0) when the
 // server supports it and splitMode is not "tensor" (upstream llama.cpp forbids combining them).
 // wantMiB < 0 disables caching, > 0 requests an explicit size, and 0 auto-budgets 60% of free
-// headroom above a 128 MiB reserve (rounded to 64 MiB steps, minimum 128 MiB).
+// headroom above a 384 MiB cuBLAS/CUDA-graph reserve (rounded to 64 MiB steps, minimum 128 MiB).
 func moeCacheArgs(wantMiB, nCpuMoe int, splitMode string, headroomMiB int, known map[string]bool) []string {
 	if known == nil || !known["--moe-cache-mib"] {
 		return nil
@@ -300,7 +310,7 @@ func moeCacheArgs(wantMiB, nCpuMoe int, splitMode string, headroomMiB int, known
 	}
 	budget := wantMiB
 	if budget == 0 {
-		avail := headroomMiB - 128
+		avail := headroomMiB - 384
 		if avail < 256 {
 			return nil
 		}

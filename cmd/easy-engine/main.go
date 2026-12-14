@@ -112,7 +112,9 @@ func realMain() int {
 	case "setup":
 		code = cmdServe(args, true)
 	case "probe":
-		code = cmdProbe()
+		code = cmdProbe(args)
+	case "audit":
+		code = cmdAudit(args)
 	case "plan":
 		code = cmdPlan(args)
 	case "gpu":
@@ -184,7 +186,12 @@ func openBrowser(url string) {
 	go c.Wait()
 }
 
-func cmdProbe() int {
+func cmdProbe(args []string) int {
+	fs := newFlags("probe")
+	explain := fs.Bool("explain", false, "print detected hardware capabilities, topology, and auto-tuned parameters")
+	if fs.Parse(args) != nil {
+		return 2
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	hw, err := probe.Probe(ctx)
@@ -192,7 +199,69 @@ func cmdProbe() int {
 		fmt.Fprintln(os.Stderr, "probe:", err)
 		return 1
 	}
+	if *explain {
+		return printAudit(run.AuditHardware(hw), false)
+	}
 	return printJSON(hw)
+}
+
+func cmdAudit(args []string) int {
+	fs := newFlags("audit")
+	asJSON := fs.Bool("json", false, "print raw JSON audit")
+	if fs.Parse(args) != nil {
+		return 2
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	hw, err := probe.Probe(ctx)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "audit:", err)
+		return 1
+	}
+	return printAudit(run.AuditHardware(hw), *asJSON)
+}
+
+func printAudit(a run.GPUPolicyAudit, asJSON bool) int {
+	if asJSON {
+		return printJSON(a)
+	}
+	fmt.Printf("topology: cards=%d cross_socket=%v fingerprint=%s", a.Topology.CardCount, a.Topology.CrossSocket, a.Topology.Fingerprint)
+	if a.Topology.TotalPeakBWGbps > 0 {
+		fmt.Printf(" total_bw=%.1f GB/s", a.Topology.TotalPeakBWGbps)
+	}
+	if a.Topology.MinPCIeBWGbps > 0 {
+		fmt.Printf(" min_pcie=%.2f GB/s ratio=%.1fx", a.Topology.MinPCIeBWGbps, a.Topology.VRAMToPCIeRatio)
+	}
+	fmt.Println()
+	for _, g := range a.GPUs {
+		numa := "n/a"
+		if g.NUMANode != nil {
+			numa = fmt.Sprintf("%d", *g.NUMANode)
+		}
+		bwSrc := "table"
+		if g.MemBusWidth > 0 && g.MaxMemClockMHz > 0 {
+			bwSrc = fmt.Sprintf("%db@%dMHz", g.MemBusWidth, g.MaxMemClockMHz)
+		}
+		fmt.Printf("  gpu[%d]: %s (%s, cc=%s, %d MiB) bw=%.1f GB/s (%s) pcie=Gen%dx%d(eff %.2f GB/s) numa=%s\n",
+			g.Index, g.Name, g.Vendor, g.ComputeCap, g.VRAMTotalMiB, g.PeakBWGbps, bwSrc,
+			probe.EffectivePCIeGen(g), probe.EffectivePCIeWidth(g), g.PCIeBWGbps, numa)
+		if g.Capabilities != nil {
+			c := g.Capabilities
+			fmt.Printf("          caps: fast_fp16=%v slow_fp16=%v dp4a=%v tensor_cores=%v cuda_graphs=%v pdl=%v\n",
+				c.HasFastFP16, c.SlowFP16, c.HasDP4A, c.HasTensorCores, c.HasCUDAGraphs, c.HasPDL)
+		}
+	}
+	fmt.Printf("policy: family=%s split(moe=%s, dense=%s) kv(non_mtp=%s) ubatch(512m=%d, 1.5g=%d, 4g=%d)\n",
+		a.Family, a.MoESplitMode, a.DenseSplitMode, a.NonMTPKV, a.UBatchTight, a.UBatchMedium, a.UBatchRoomy)
+	if len(a.AccelEnv) > 0 {
+		fmt.Printf("env:    %s\n", strings.Join(a.AccelEnv, " "))
+	} else {
+		fmt.Println("env:    (none)")
+	}
+	for _, n := range a.Notes {
+		fmt.Printf("note:   %s\n", n)
+	}
+	return 0
 }
 
 func printJSON(v any) int {

@@ -184,8 +184,8 @@ func TestWithUBatchAndMoECacheArgs(t *testing.T) {
 		t.Fatalf("withUBatch clamped to -b 1024: got %q", got)
 	}
 
-	// Auto MoE cache budgeting: headroom 1128 -> avail 1000 -> 60% = 600 -> floor64 = 576.
-	if got := strings.Join(moeCacheArgs(0, 5, "none", 1128, known), " "); got != "--moe-cache-mib 576" {
+	// Auto MoE cache budgeting: headroom 1384 -> avail 1000 (above 384 MiB reserve) -> 60% = 600 -> floor64 = 576.
+	if got := strings.Join(moeCacheArgs(0, 5, "none", 1384, known), " "); got != "--moe-cache-mib 576" {
 		t.Fatalf("auto moeCacheArgs: got %q, want %q", got, "--moe-cache-mib 576")
 	}
 	// Explicit size.

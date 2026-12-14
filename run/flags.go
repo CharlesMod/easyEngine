@@ -199,14 +199,117 @@ func balancedCardShares(cards []fit.CardShare) bool {
 }
 
 // mindCardArgs renders the card-placement flags for a mind. Multi-GPU balanced splits default
-// to --split-mode tensor whenever the llama-server build supports it (delivering ~5x prefill
-// and +60% decode over layer split on dual Pascal/modern GPUs); asymmetric cards or older builds
-// fall back to fit.CardsArgs's --split-mode layer --tensor-split.
+// to --split-mode tensor whenever the llama-server build supports it; asymmetric cards or older
+// builds fall back to fit.CardsArgs's --split-mode layer --tensor-split.
 func mindCardArgs(shape fit.CardsShape, h *Help) []string {
-	if len(shape.Cards) > 1 && helpSupportsTensorSplit(h) && balancedCardShares(shape.Cards) {
-		return []string{"--split-mode", "tensor", "--main-gpu", "0"}
+	return mindCardArgsFor(shape, h, "", GPUFamilyOther, false)
+}
+
+// mindCardArgsFor renders card-placement flags honoring an optional explicit splitMode
+// ("", "auto", "layer", or "tensor") and per-architecture defaults (e.g., layer split for MoE on sm_60).
+func mindCardArgsFor(shape fit.CardsShape, h *Help, splitMode string, fam GPUFamily, moe bool) []string {
+	layerArgs := func() []string {
+		return fit.CardsArgs(shape)[len(fit.Args(shape.Shape)):]
 	}
-	return fit.CardsArgs(shape)[len(fit.Args(shape.Shape)):]
+	if len(shape.Cards) <= 1 {
+		return layerArgs()
+	}
+	switch strings.ToLower(strings.TrimSpace(splitMode)) {
+	case "layer":
+		return layerArgs()
+	case "tensor":
+		if helpSupportsTensorSplit(h) {
+			return []string{"--split-mode", "tensor", "--main-gpu", "0"}
+		}
+		return layerArgs()
+	default: // "" or "auto"
+		if PreferLayerSplit(fam, moe) {
+			return layerArgs()
+		}
+		if helpSupportsTensorSplit(h) && balancedCardShares(shape.Cards) {
+			return []string{"--split-mode", "tensor", "--main-gpu", "0"}
+		}
+		return layerArgs()
+	}
+}
+
+// withUBatch updates an existing -ub/--ubatch-size flag in args when ub exceeds the default 512,
+// clamping ub to the active -b/--batch-size so llama-server never sees ub > batch.
+func withUBatch(args []string, ub int, known map[string]bool) []string {
+	if ub <= 512 || !has(known, "-ub", "--ubatch-size") {
+		return args
+	}
+	batch := 0
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == "-b" || args[i] == "--batch-size" {
+			if n, err := strconv.Atoi(args[i+1]); err == nil && n > 0 {
+				batch = n
+			}
+		}
+	}
+	if batch > 0 && ub > batch {
+		ub = batch
+	}
+	if ub <= 512 {
+		return args
+	}
+	out := append([]string(nil), args...)
+	for i := 0; i+1 < len(out); i++ {
+		if out[i] == "-ub" || out[i] == "--ubatch-size" {
+			out[i+1] = strconv.Itoa(ub)
+			return out
+		}
+	}
+	return out
+}
+
+// effectiveSplitMode returns the last --split-mode / -sm value present in args ("" when absent).
+func effectiveSplitMode(args []string, h *Help) string {
+	mode := ""
+	for _, g := range group(args) {
+		if len(g) >= 2 && sameFlagName(g[0], "--split-mode", h) {
+			mode = strings.ToLower(strings.TrimSpace(g[1]))
+		}
+	}
+	return mode
+}
+
+// effectiveNCpuMoe returns the active --n-cpu-moe / -ncmoe count from args (0 when absent).
+func effectiveNCpuMoe(args []string, h *Help) int {
+	n := 0
+	for _, g := range group(args) {
+		if len(g) >= 2 && sameFlagName(g[0], "--n-cpu-moe", h) {
+			if v, err := strconv.Atoi(strings.TrimSpace(g[1])); err == nil && v > 0 {
+				n = v
+			}
+		}
+	}
+	return n
+}
+
+// moeCacheArgs returns --moe-cache-mib flags for partial-offload MoE runs (nCpuMoe > 0) when the
+// server supports it and splitMode is not "tensor" (upstream llama.cpp forbids combining them).
+// wantMiB < 0 disables caching, > 0 requests an explicit size, and 0 auto-budgets 60% of free
+// headroom above a 128 MiB reserve (rounded to 64 MiB steps, minimum 128 MiB).
+func moeCacheArgs(wantMiB, nCpuMoe int, splitMode string, headroomMiB int, known map[string]bool) []string {
+	if known == nil || !known["--moe-cache-mib"] {
+		return nil
+	}
+	if nCpuMoe <= 0 || wantMiB < 0 || strings.EqualFold(strings.TrimSpace(splitMode), "tensor") {
+		return nil
+	}
+	budget := wantMiB
+	if budget == 0 {
+		avail := headroomMiB - 128
+		if avail < 256 {
+			return nil
+		}
+		budget = (avail * 60 / 100) / 64 * 64
+		if budget < 128 {
+			return nil
+		}
+	}
+	return []string{"--moe-cache-mib", strconv.Itoa(budget)}
 }
 
 // sameFlagName reports whether a and b refer to the same llama-server flag (including short/long
@@ -228,12 +331,18 @@ func sameFlagName(a, b string, h *Help) bool {
 			return "--tensor-split"
 		case "-ncmoe", "--n-cpu-moe":
 			return "--n-cpu-moe"
+		case "--moe-cache-mib":
+			return "--moe-cache-mib"
 		case "--layered-prefill", "--no-layered-prefill", "-lp":
 			return "--layered-prefill"
 		case "-fa", "--flash-attn":
 			return "--flash-attn"
 		case "-t", "--threads":
 			return "--threads"
+		case "-ctk", "--cache-type-k":
+			return "--cache-type-k"
+		case "-ctv", "--cache-type-v":
+			return "--cache-type-v"
 		}
 		return n
 	}
@@ -258,15 +367,24 @@ func mergeMindArgs(base, extra []string, h *Help) []string {
 	}
 	eg := group(extra)
 	dropTensorSplit := false
+	dropMoECache := false
 	for _, o := range eg {
-		if sameFlagName(o[0], "--split-mode", h) && len(o) >= 2 && (o[1] == "tensor" || o[1] == "none") {
-			dropTensorSplit = true
+		if sameFlagName(o[0], "--split-mode", h) && len(o) >= 2 {
+			if o[1] == "tensor" || o[1] == "none" {
+				dropTensorSplit = true
+			}
+			if o[1] == "tensor" {
+				dropMoECache = true
+			}
 		}
 	}
 	var out []string
 	for _, g := range group(base) {
 		drop := false
 		if dropTensorSplit && sameFlagName(g[0], "--tensor-split", h) {
+			drop = true
+		}
+		if dropMoECache && sameFlagName(g[0], "--moe-cache-mib", h) {
 			drop = true
 		}
 		for _, o := range eg {

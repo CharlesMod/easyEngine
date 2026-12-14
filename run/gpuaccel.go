@@ -111,17 +111,22 @@ func GPUAccel(g probe.GPU, accel string, existingEnv []string) AccelPlan {
 		}
 	case GPUFamilyPascalDP4A:
 		// Pascal sm_61 (P40 / GTX 10-series): fast DP4A INT8, 1/64 FP16 throughput.
-		// Force FP32 cuBLAS compute so BF16/F16 layers (HC, norms, embeddings, output head) never fall into slow FP16 GEMM,
+		// Force FP32 cuBLAS compute so BF16/F16 layers never fall into slow FP16 GEMM,
 		// and enable CUDA graph optimization to cut MoE/MTP launch overhead.
+		// Never set GGML_CUDA_P2P=1 on dual-socket Pascal (UPI P2P causes severe regressions).
 		want = [][2]string{
 			{"GGML_CUDA_CUBLAS_COMPUTE_TYPE", "f32"},
 			{"GGML_CUDA_GRAPH_OPT", "1"},
 		}
 	case GPUFamilyPascalFP16:
-		// Pascal sm_60 (Tesla P100): native 2:1 FP16 (18.7 TFLOPS) + HBM2, but NO DP4A instruction.
-		// Prefer FP16 cuBLAS compute (2x faster than FP32 on sm_60) + CUDA graph optimization.
+		// Pascal sm_60 (Tesla P100): native 2:1 FP16 (18.7 TFLOPS) + HBM2, no hardware DP4A.
+		// llama.cpp already selects FP16 cuBLAS on sm_60 while respecting GGML_PREC_F32 ops,
+		// so leave GGML_CUDA_CUBLAS_COMPUTE_TYPE unset; select ALGO6 to avoid long-chain FP16
+		// accumulation drift, guard FP16 GEMM flash-attention precision, and enable CUDA graph
+		// optimization. Never set GGML_CUDA_P2P=1 on dual-socket Pascal.
 		want = [][2]string{
-			{"GGML_CUDA_CUBLAS_COMPUTE_TYPE", "f16"},
+			{"GGML_CUDA_CUBLAS_ALGO_PASCAL", "6"},
+			{"GGML_CUDA_FA_GEMM_PREC", "32"},
 			{"GGML_CUDA_GRAPH_OPT", "1"},
 		}
 	}
@@ -140,4 +145,42 @@ func GPUAccel(g probe.GPU, accel string, existingEnv []string) AccelPlan {
 	}
 	note := fmt.Sprintf("%s (%s, %s): %s", fam, cc, g.Name, strings.Join(env, " "))
 	return AccelPlan{Family: fam, Env: env, Note: note}
+}
+
+// RecommendedUBatch returns an architecture-aware microbatch size (-ub) when the caller did not
+// pin one explicitly. Larger microbatches saturate sm_60 HGEMM and sm_120 Tensor Cores on prefill
+// when context depth and remaining VRAM headroom comfortably support them.
+func RecommendedUBatch(fam GPUFamily, ctxPerSlot, headroomMiB int) int {
+	if ctxPerSlot < 4096 {
+		return 512
+	}
+	switch fam {
+	case GPUFamilyPascalFP16:
+		if headroomMiB >= 2048 {
+			return 2048
+		}
+	case GPUFamilyBlackwell:
+		if headroomMiB >= 3072 {
+			return 2048
+		}
+		if headroomMiB >= 1024 {
+			return 1024
+		}
+	}
+	return 512
+}
+
+// PreferLayerSplit reports whether balanced multi-GPU placement should default to --split-mode layer
+// instead of --split-mode tensor for this GPU family and model type.
+// On multi-card sm_60 (Tesla P100), MoE decode is substantially faster in layer split than tensor
+// split, whereas dense models and sm_61/modern cards benefit from tensor split.
+func PreferLayerSplit(fam GPUFamily, moe bool) bool {
+	return fam == GPUFamilyPascalFP16 && moe
+}
+
+// PreferF16KV reports whether an unspecified KV cache type should prefer f16 on this GPU family.
+// On sm_60 without hardware DP4A, non-MTP quantized KV decode falls through emulated int8 dot
+// products; f16 KV avoids that stall whenever VRAM fits.
+func PreferF16KV(fam GPUFamily, hasMTP bool) bool {
+	return fam == GPUFamilyPascalFP16 && !hasMTP
 }

@@ -23,8 +23,12 @@ type GPU struct {
 	VRAMUsedMiB   int    `json:"vram_used_mib"` // all processes, ours included
 	UnifiedMemory bool   `json:"unified_memory"`
 	Source        string `json:"source"`                // nvidia-smi | sysfs | sysctl | llama-list-devices | wmi
-	Driver        string `json:"driver,omitempty"`      // NVIDIA driver version from nvidia-smi ("580.95.05"); empty when not read
-	ComputeCap    string `json:"compute_cap,omitempty"` // NVIDIA CUDA compute capability ("6.0", "6.1", "12.0"); empty when not read
+	Driver        string  `json:"driver,omitempty"`       // NVIDIA driver version from nvidia-smi ("580.95.05"); empty when not read
+	ComputeCap    string  `json:"compute_cap,omitempty"`  // NVIDIA CUDA compute capability ("6.0", "6.1", "12.0"); empty when not read
+	PeakBWGbps    float64 `json:"peak_bw_gbps,omitempty"` // nominal peak memory bandwidth (GB/s); 0 unknown
+	MemUtilPct    *int    `json:"mem_util_pct,omitempty"` // memory controller utilization (%) from nvidia-smi; nil unknown
+	PCIeGen       int     `json:"pcie_gen,omitempty"`     // current PCIe link generation (1..5); 0 unknown
+	PCIeWidth     int     `json:"pcie_width,omitempty"`   // current PCIe link width (e.g. 8, 16); 0 unknown
 
 	sysfsPath string // unexported: lets Others re-read live use
 }
@@ -99,6 +103,9 @@ func ProbeWith(ctx context.Context, s Sources) (Hardware, error) {
 				}
 			}
 		}
+		if tl, err := s.Run(ctx, "nvidia-smi", "--query-gpu=utilization.memory,pcie.link.gen.current,pcie.link.width.current", "--format=csv,noheader,nounits"); err == nil {
+			applyNvidiaTelemetry(gs, string(tl))
+		}
 		hw.GPUs = append(hw.GPUs, gs...)
 	}
 	switch goos {
@@ -115,6 +122,9 @@ func ProbeWith(ctx context.Context, s Sources) (Hardware, error) {
 	for i := range hw.GPUs {
 		if hw.GPUs[i].Source != "nvidia-smi" { // nvidia-smi's own index is what -i takes
 			hw.GPUs[i].Index = i
+		}
+		if hw.GPUs[i].PeakBWGbps == 0 {
+			hw.GPUs[i].PeakBWGbps = PeakBandwidthGBs(hw.GPUs[i].Name)
 		}
 	}
 	if hw.RAMTotalMiB == 0 && hw.CPUName == "" && len(hw.GPUs) == 0 {
@@ -145,10 +155,34 @@ func ParseNvidiaSMI(out string) []GPU {
 		gs = append(gs, GPU{
 			Index: idx, Vendor: "nvidia", Name: name,
 			VRAMTotalMiB: atoiMiB(f[len(f)-2]), VRAMUsedMiB: atoiMiB(f[len(f)-1]),
-			Source: "nvidia-smi",
+			Source: "nvidia-smi", PeakBWGbps: PeakBandwidthGBs(name),
 		})
 	}
 	return gs
+}
+
+// applyNvidiaTelemetry parses `--query-gpu=utilization.memory,pcie.link.gen.current,pcie.link.width.current --format=csv,noheader,nounits`.
+func applyNvidiaTelemetry(gs []GPU, out string) {
+	lines := nonEmptyLines(out)
+	for i := range gs {
+		if i >= len(lines) {
+			break
+		}
+		f := strings.Split(lines[i], ",")
+		if len(f) < 3 {
+			continue
+		}
+		if u, err := strconv.Atoi(strings.TrimSpace(f[0])); err == nil && u >= 0 {
+			v := u
+			gs[i].MemUtilPct = &v
+		}
+		if gen, err := strconv.Atoi(strings.TrimSpace(f[1])); err == nil && gen > 0 {
+			gs[i].PCIeGen = gen
+		}
+		if w, err := strconv.Atoi(strings.TrimSpace(f[2])); err == nil && w > 0 {
+			gs[i].PCIeWidth = w
+		}
+	}
 }
 
 // firstLine is the first non-empty line of s, trimmed.

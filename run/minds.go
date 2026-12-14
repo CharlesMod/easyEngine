@@ -54,6 +54,14 @@ type MindAsk struct {
 	// Args are more llama-server flags, laid after the engine's own (such as the draft's cache
 	// type, -ctkd q4_0 -ctvd q4_0).
 	Args []string `json:"args,omitempty"`
+	// SplitMode overrides automatic multi-GPU placement ("auto", "layer", or "tensor").
+	// Under "auto" (or empty), dense models default to tensor split on balanced cards while
+	// sm_60 MoE models default to layer split.
+	SplitMode string `json:"split_mode,omitempty"`
+	// MoECacheMiB controls --moe-cache-mib for partial-offload MoE runs (--n-cpu-moe > 0) when
+	// not using tensor split: 0 auto-budgets from spare VRAM, > 0 sets an explicit MiB size,
+	// and < 0 disables automatic caching.
+	MoECacheMiB int `json:"moe_cache_mib,omitempty"`
 	// Draft is a drafter model file for draft-mtp or draft-simple (llama-server
 	// --spec-draft-model): a model whose MTP head is a file of its own (Gemma 4), or a small draft model.
 	Draft string `json:"draft,omitempty"`
@@ -136,9 +144,11 @@ type Mind struct {
 
 	// Learned inference and wake timings from the calibration book (state.json),
 	// exposed for ready, asleep, and stopped minds alike so routers can pick the fastest frame.
-	PrefillTokPerS float64 `json:"prefill_tok_s,omitempty"`
-	DecodeTokPerS  float64 `json:"decode_tok_s,omitempty"`
-	WakeSeconds    float64 `json:"wake_seconds,omitempty"`
+	PrefillTokPerS  float64 `json:"prefill_tok_s,omitempty"`
+	DecodeTokPerS   float64 `json:"decode_tok_s,omitempty"`
+	WakeSeconds     float64 `json:"wake_seconds,omitempty"`
+	EffectiveBWGbps float64 `json:"effective_bw_gbps,omitempty"`
+	BWEfficiencyPct float64 `json:"bw_efficiency_pct,omitempty"`
 
 	profiles  map[string]catalog.SamplerProfile
 	projector bool
@@ -180,12 +190,14 @@ type mindRun struct {
 	rereads map[int]context.CancelFunc
 	landed  int
 	// for measuring it again after calls (its card memory grows at call time: pictures, batches)
-	seed     fit.Footprint
-	gpu      string
-	bookKey  string
-	peakMiB  int
-	readyMiB int
-	recorded int         // the reading last kept in the book
+	seed             fit.Footprint
+	gpu              string
+	bookKey          string
+	peakMiB          int
+	readyMiB         int
+	recorded         int // the reading last kept in the book
+	activeWeightsMiB float64
+	activePeakBWGbps float64
 	autoing  bool        // a re-forming the engine chose is under way
 	held     string      // the rule that last held a narrowing back, said once
 	inAir    map[int]int // the guessed prompt tokens of each admitted call
@@ -372,6 +384,10 @@ func (s *Supervisor) RecordMindPerf(name string, prefillTokS, decodeTokS float64
 		cur.PrefillTokPerS = perf.PrefillTokPerS
 		cur.DecodeTokPerS = perf.DecodeTokPerS
 		cur.WakeSeconds = perf.WakeSeconds
+		if cur.activeWeightsMiB > 0 && perf.DecodeTokPerS > 0 {
+			cur.EffectiveBWGbps = probe.EffectiveBandwidthGBs(cur.activeWeightsMiB, perf.DecodeTokPerS)
+			cur.BWEfficiencyPct = probe.BandwidthEfficiencyPct(cur.EffectiveBWGbps, cur.activePeakBWGbps)
+		}
 		if prev.Samples == 0 ||
 			relShift(prev.DecodeTokPerS, perf.DecodeTokPerS) >= 0.15 ||
 			relShift(prev.PrefillTokPerS, perf.PrefillTokPerS) >= 0.15 {
@@ -574,6 +590,17 @@ func (s *Supervisor) Minds() []Mind {
 		}
 	}
 	s.mu.Unlock()
+	s.minds.mu.Lock()
+	for i := range out {
+		if out[i].DecodeTokPerS <= 0 || out[i].EffectiveBWGbps > 0 {
+			continue
+		}
+		if mr := s.minds.m[out[i].Name]; mr != nil && mr.activeWeightsMiB > 0 {
+			out[i].EffectiveBWGbps = probe.EffectiveBandwidthGBs(mr.activeWeightsMiB, out[i].DecodeTokPerS)
+			out[i].BWEfficiencyPct = probe.BandwidthEfficiencyPct(out[i].EffectiveBWGbps, mr.activePeakBWGbps)
+		}
+	}
+	s.minds.mu.Unlock()
 
 	for i := range out { // each slot busy or not, from the server, outside the lock
 		if out[i].Phase == "ready" {
@@ -626,6 +653,11 @@ func (s *Supervisor) startMind(ctx context.Context, a MindAsk) (Mind, error) {
 	a.settle()
 	if len(a.Cards) == 0 {
 		return Mind{}, &MindError{Status: 400, Code: "bad_request", Msg: "name the cards to lay the mind on (cards)"}
+	}
+	switch strings.ToLower(strings.TrimSpace(a.SplitMode)) {
+	case "", "auto", "layer", "tensor":
+	default:
+		return Mind{}, &MindError{Status: 400, Code: "bad_request", Msg: "split_mode must be auto, layer, or tensor"}
 	}
 	defer s.turnPoke() // a laying or its failing is an event the waiting turns look again on
 	t0, last := time.Now(), time.Now()
@@ -774,8 +806,32 @@ func (s *Supervisor) startMind(ctx context.Context, a MindAsk) (Mind, error) {
 	if samplerID == "" {
 		notes = append(notes, "no catalogue model matches the file's name: no sampler at launch, X-Easy-Sampler passes through")
 	}
+	var primaryGPU probe.GPU
+	var hasPrimaryGPU bool
+	if !metal {
+		if ad, ok := adapterOf(pic.Adapters, a.Cards[0]); ok {
+			primaryGPU = probe.GPU{Index: ad.Index, Vendor: ad.Vendor, Name: ad.Name}
+			if hw, herr := s.Hardware(ctx, false); herr == nil {
+				for _, hg := range hw.GPUs {
+					if hg.Index == ad.Index && hg.ComputeCap != "" {
+						primaryGPU.ComputeCap = hg.ComputeCap
+						break
+					}
+				}
+			}
+			hasPrimaryGPU = true
+		}
+	}
+	fam := GPUFamilyOther
+	if hasPrimaryGPU && plan.AccelOf(s.backendNow()) == "cuda" {
+		fam = ClassifyGPU(primaryGPU)
+	}
+	headroomMiB := max(0, cf.FreeMiB-shape.VRAMMiB)
 	args, _ := BuildArgs(ans.Path, shape.Shape, "127.0.0.1", port, a.Name, known, official)
-	args = append(args, mindCardArgs(shape, help)...)
+	if fam != GPUFamilyOther {
+		args = withUBatch(args, RecommendedUBatch(fam, shape.CtxPerSlot, headroomMiB), known)
+	}
+	args = append(args, mindCardArgsFor(shape, help, a.SplitMode, fam, ans.moe)...)
 	var spec []string
 	for _, t := range a.Spec {
 		if t == "draft-mtp" && a.Draft == "" && !hasMTP(ans.Path) {
@@ -793,8 +849,7 @@ func (s *Supervisor) startMind(ctx context.Context, a MindAsk) (Mind, error) {
 		}
 		args = append(args, "--mmproj", a.Projector)
 	}
-	// a drafter file is loaded only for a draft-* type: llama-server asserts on a Gemma 4
-	// drafter it was given without draft-mtp
+	// a drafter file is loaded only for a draft-* type: llama-server asserts on a drafter it was given without draft-mtp
 	drafts := false
 	for _, t := range spec {
 		drafts = drafts || strings.HasPrefix(t, "draft-")
@@ -808,13 +863,37 @@ func (s *Supervisor) startMind(ctx context.Context, a MindAsk) (Mind, error) {
 		}
 		args = append(args, "--spec-draft-model", a.Draft)
 	}
-	if known["--fit"] { // the engine has fitted the shape itself: llama-server's own fitting (a trial context, ~1.3 s on a P40) is skipped
+	if known["--fit"] { // the engine has fitted the shape itself: llama-server's own fitting is skipped
 		args = append(args, "--fit", "off")
 	}
 	if a.Threads > 0 {
 		args = append(args, "-t", fmt.Sprint(a.Threads))
 	}
 	args = mergeMindArgs(args, a.Args, help)
+	// Add --moe-cache-mib for partial-offload MoE runs unless already explicitly set in Args.
+	hasExplicitMoECache := false
+	for _, g := range group(args) {
+		if sameFlagName(g[0], "--moe-cache-mib", help) {
+			hasExplicitMoECache = true
+			break
+		}
+	}
+	effSplit := effectiveSplitMode(args, help)
+	if !hasExplicitMoECache {
+		if mc := moeCacheArgs(a.MoECacheMiB, effectiveNCpuMoe(args, help), effSplit, headroomMiB, known); len(mc) > 0 {
+			args = append(args, mc...)
+		}
+	}
+	var activePeakBW float64
+	if effSplit == "tensor" && len(a.Cards) > 1 {
+		for _, c := range a.Cards {
+			if ad, ok := adapterOf(pic.Adapters, c); ok {
+				activePeakBW += probe.PeakBandwidthGBs(ad.Name)
+			}
+		}
+	} else if hasPrimaryGPU {
+		activePeakBW = probe.PeakBandwidthGBs(primaryGPU.Name)
+	}
 	launchBin, numaNode := bin, -1
 	if a.NUMA {
 		if ad, ok := adapterOf(pic.Adapters, a.Cards[0]); ok {
@@ -835,17 +914,8 @@ func (s *Supervisor) startMind(ctx context.Context, a MindAsk) (Mind, error) {
 	env := append([]string{}, s.cfg.ExtraEnv...)
 	if !metal {
 		env = append(env, "CUDA_DEVICE_ORDER=PCI_BUS_ID", "CUDA_VISIBLE_DEVICES="+strings.Join(uuids, ","))
-		if ad, ok := adapterOf(pic.Adapters, a.Cards[0]); ok {
-			g := probe.GPU{Index: ad.Index, Vendor: ad.Vendor, Name: ad.Name}
-			if hw, herr := s.Hardware(ctx, false); herr == nil {
-				for _, hg := range hw.GPUs {
-					if hg.Index == ad.Index && hg.ComputeCap != "" {
-						g.ComputeCap = hg.ComputeCap
-						break
-					}
-				}
-			}
-			if acc := GPUAccel(g, plan.AccelOf(s.backendNow()), env); len(acc.Env) > 0 {
+		if hasPrimaryGPU {
+			if acc := GPUAccel(primaryGPU, plan.AccelOf(s.backendNow()), env); len(acc.Env) > 0 {
 				env = append(env, acc.Env...)
 				s.logf("mind %s: accel: %s", a.Name, acc.Note)
 			}
@@ -866,7 +936,7 @@ func (s *Supervisor) startMind(ctx context.Context, a MindAsk) (Mind, error) {
 	if _, ok := s.minds.given[a.Name]; !ok {
 		s.minds.given[a.Name] = [2]int{a.Slots, shape.CtxPerSlot}
 	}
-	mr := &mindRun{ask: a, inAir: map[int]int{}, Mind: Mind{Name: a.Name, Model: ans.Model, Path: ans.Path, Cards: append([]int(nil), a.Cards...), Shape: shape, CtxPerSlot: shape.CtxPerSlot,
+	mr := &mindRun{ask: a, inAir: map[int]int{}, activeWeightsMiB: ans.activeWeightsMiB, activePeakBWGbps: activePeakBW, Mind: Mind{Name: a.Name, Model: ans.Model, Path: ans.Path, Cards: append([]int(nil), a.Cards...), Shape: shape, CtxPerSlot: shape.CtxPerSlot,
 		Phase: "starting", Port: port, Started: time.Now(), Log: logPath,
 		Sampler: samplerID, Spec: spec, Notes: notes, NUMA: max(numaNode, 0), DefaultSampler: a.DefaultSampler, profiles: profiles, projector: a.Projector != "", LastShape: note}, ready: make(chan struct{})}
 	url := fmt.Sprintf("http://127.0.0.1:%d", port)

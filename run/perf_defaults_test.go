@@ -135,3 +135,80 @@ func TestMoEOffloadSeed(t *testing.T) {
 		t.Fatalf("adj.WeightsMiB = %.1f, want 12800", adj.WeightsMiB)
 	}
 }
+
+func TestMindCardArgsForArchAndOverride(t *testing.T) {
+	helpWithTensor := ParseHelp(`
+-m, --model FNAME                       model path
+-c, --ctx-size N                        ctx size
+-b, --batch-size N                      batch size
+-ub, --ubatch-size N                    ubatch size
+-sm, --split-mode {none,layer,row,tensor}  how to split the model
+`)
+	balanced := fit.CardsShape{
+		Shape: fit.Shape{Slots: 1, CtxPerSlot: 65536, KVType: "q8_0"},
+		Split: fit.SplitCards,
+		Cards: []fit.CardShare{{Card: 0, Share: 0.500}, {Card: 1, Share: 0.500}},
+	}
+
+	// sm_60 MoE auto -> layer split
+	gotP100MoE := strings.Join(mindCardArgsFor(balanced, helpWithTensor, "auto", GPUFamilyPascalFP16, true), " ")
+	if !strings.Contains(gotP100MoE, "--split-mode layer") {
+		t.Fatalf("sm_60 MoE auto expected layer split, got %q", gotP100MoE)
+	}
+	// sm_60 dense auto -> tensor split
+	gotP100Dense := strings.Join(mindCardArgsFor(balanced, helpWithTensor, "auto", GPUFamilyPascalFP16, false), " ")
+	if gotP100Dense != "--split-mode tensor --main-gpu 0" {
+		t.Fatalf("sm_60 dense auto expected tensor split, got %q", gotP100Dense)
+	}
+	// sm_60 MoE explicit tensor override -> tensor split
+	gotOverride := strings.Join(mindCardArgsFor(balanced, helpWithTensor, "tensor", GPUFamilyPascalFP16, true), " ")
+	if gotOverride != "--split-mode tensor --main-gpu 0" {
+		t.Fatalf("explicit tensor override expected tensor split, got %q", gotOverride)
+	}
+	// sm_61 explicit layer override -> layer split
+	gotLayer := strings.Join(mindCardArgsFor(balanced, helpWithTensor, "layer", GPUFamilyPascalDP4A, false), " ")
+	if !strings.Contains(gotLayer, "--split-mode layer") {
+		t.Fatalf("explicit layer override expected layer split, got %q", gotLayer)
+	}
+}
+
+func TestWithUBatchAndMoECacheArgs(t *testing.T) {
+	known := map[string]bool{"-b": true, "-ub": true, "--moe-cache-mib": true}
+	base := []string{"-m", "x.gguf", "-b", "4096", "-ub", "512"}
+	if got := strings.Join(withUBatch(base, 2048, known), " "); !strings.Contains(got, "-ub 2048") {
+		t.Fatalf("withUBatch 2048: got %q", got)
+	}
+	// Clamp to -b when -b < ub.
+	smallB := []string{"-m", "x.gguf", "-b", "1024", "-ub", "512"}
+	if got := strings.Join(withUBatch(smallB, 2048, known), " "); !strings.Contains(got, "-ub 1024") {
+		t.Fatalf("withUBatch clamped to -b 1024: got %q", got)
+	}
+
+	// Auto MoE cache budgeting: headroom 1128 -> avail 1000 -> 60% = 600 -> floor64 = 576.
+	if got := strings.Join(moeCacheArgs(0, 5, "none", 1128, known), " "); got != "--moe-cache-mib 576" {
+		t.Fatalf("auto moeCacheArgs: got %q, want %q", got, "--moe-cache-mib 576")
+	}
+	// Explicit size.
+	if got := strings.Join(moeCacheArgs(1024, 5, "layer", 400, known), " "); got != "--moe-cache-mib 1024" {
+		t.Fatalf("explicit moeCacheArgs: got %q", got)
+	}
+	// Disabled (-1), tensor split, nCpuMoe == 0, or unsupported flag must all emit nil.
+	if got := moeCacheArgs(-1, 5, "none", 2000, known); len(got) != 0 {
+		t.Fatalf("disabled moeCacheArgs must be empty: %v", got)
+	}
+	if got := moeCacheArgs(0, 5, "tensor", 2000, known); len(got) != 0 {
+		t.Fatalf("tensor split moeCacheArgs must be empty: %v", got)
+	}
+	if got := moeCacheArgs(0, 0, "none", 2000, known); len(got) != 0 {
+		t.Fatalf("zero nCpuMoe moeCacheArgs must be empty: %v", got)
+	}
+	if got := moeCacheArgs(0, 5, "none", 2000, map[string]bool{"-ub": true}); len(got) != 0 {
+		t.Fatalf("unsupported --moe-cache-mib must be empty: %v", got)
+	}
+
+	// mergeMindArgs strips --moe-cache-mib when extra overrides to --split-mode tensor.
+	merged := strings.Join(mergeMindArgs([]string{"--split-mode", "layer", "--moe-cache-mib", "512"}, []string{"--split-mode", "tensor"}, nil), " ")
+	if strings.Contains(merged, "--moe-cache-mib") {
+		t.Fatalf("mergeMindArgs should strip --moe-cache-mib on tensor override: %q", merged)
+	}
+}

@@ -349,6 +349,14 @@ func (s *Supervisor) launchOnce(ctx context.Context, lc loadCtx, shape fit.Shape
 	}
 	known := knownFlags(lc.in.bin, s.cfg.ExtraEnv)
 	args, dropped := BuildArgs(lc.in.modelPath, shape, "127.0.0.1", port, alias, known, official)
+	if lc.hasG && plan.AccelOf(lc.in.backend) == "cuda" {
+		headroomMiB := max(0, lc.sum.FreeForModelMiB-shape.VRAMMiB)
+		fam := ClassifyGPU(lc.gpu)
+		args = withUBatch(args, RecommendedUBatch(fam, shape.CtxPerSlot, headroomMiB), known)
+		if mc := moeCacheArgs(0, shape.NCpuMoe, "none", headroomMiB, known); len(mc) > 0 {
+			args = withBefore(args, "--host", mc)
+		}
+	}
 	args = withBefore(args, "--host", s.slotSaveArgs(known))
 	// the clients' launch options (run/clients.go), checked against this build's --help
 	help := helpOf(lc.in.bin, s.cfg.ExtraEnv)

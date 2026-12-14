@@ -43,8 +43,22 @@ func TestGPUAccel(t *testing.T) {
 	}
 
 	p100 := GPUAccel(probe.GPU{Vendor: "nvidia", Name: "Tesla P100-PCIE-16GB", ComputeCap: "6.0"}, "cuda", nil)
-	if !slices.Contains(p100.Env, "GGML_CUDA_CUBLAS_COMPUTE_TYPE=f16") || !slices.Contains(p100.Env, "GGML_CUDA_GRAPH_OPT=1") {
-		t.Fatalf("p100 env = %v", p100.Env)
+	for _, want := range []string{
+		"GGML_CUDA_CUBLAS_ALGO_PASCAL=6",
+		"GGML_CUDA_FA_GEMM_PREC=32",
+		"GGML_CUDA_GRAPH_OPT=1",
+	} {
+		if !slices.Contains(p100.Env, want) {
+			t.Fatalf("p100 env missing %q: %v", want, p100.Env)
+		}
+	}
+	if slices.Contains(p100.Env, "GGML_CUDA_CUBLAS_COMPUTE_TYPE=f16") {
+		t.Fatalf("p100 must not force GGML_CUDA_CUBLAS_COMPUTE_TYPE=f16: %v", p100.Env)
+	}
+	for _, bad := range []string{"GGML_CUDA_P2P=1"} {
+		if slices.Contains(p100.Env, bad) || slices.Contains(p40.Env, bad) {
+			t.Fatalf("pascal must never emit %q", bad)
+		}
 	}
 
 	// Explicit override must win.
@@ -55,9 +69,54 @@ func TestGPUAccel(t *testing.T) {
 	if !slices.Contains(ov.Env, "GGML_CUDA_GRAPH_OPT=1") {
 		t.Fatalf("non-overridden env missing: %v", ov.Env)
 	}
+	ovP100 := GPUAccel(probe.GPU{Vendor: "nvidia", Name: "Tesla P100-PCIE-16GB", ComputeCap: "6.0"}, "cuda", []string{"GGML_CUDA_CUBLAS_ALGO_PASCAL=0", "GGML_CUDA_FA_GEMM_PREC=16"})
+	if slices.Contains(ovP100.Env, "GGML_CUDA_CUBLAS_ALGO_PASCAL=6") || slices.Contains(ovP100.Env, "GGML_CUDA_FA_GEMM_PREC=32") {
+		t.Fatalf("p100 explicit overrides violated: %v", ovP100.Env)
+	}
 
 	// Non-CUDA backend gets nothing.
 	if vk := GPUAccel(probe.GPU{Vendor: "nvidia", Name: "Tesla P40", ComputeCap: "6.1"}, "vulkan", nil); len(vk.Env) != 0 {
 		t.Fatalf("non-cuda env = %v", vk.Env)
+	}
+}
+
+func TestGPUPolicyHelpers(t *testing.T) {
+	if got := RecommendedUBatch(GPUFamilyPascalFP16, 8192, 3000); got != 2048 {
+		t.Errorf("sm_60 roomy ubatch = %d, want 2048", got)
+	}
+	if got := RecommendedUBatch(GPUFamilyPascalFP16, 8192, 512); got != 512 {
+		t.Errorf("sm_60 tight ubatch = %d, want 512", got)
+	}
+	if got := RecommendedUBatch(GPUFamilyPascalFP16, 2048, 4096); got != 512 {
+		t.Errorf("sm_60 short-ctx ubatch = %d, want 512", got)
+	}
+	if got := RecommendedUBatch(GPUFamilyBlackwell, 8192, 1500); got != 1024 {
+		t.Errorf("blackwell medium headroom ubatch = %d, want 1024", got)
+	}
+	if got := RecommendedUBatch(GPUFamilyBlackwell, 8192, 4000); got != 2048 {
+		t.Errorf("blackwell large headroom ubatch = %d, want 2048", got)
+	}
+	if got := RecommendedUBatch(GPUFamilyPascalDP4A, 8192, 4096); got != 512 {
+		t.Errorf("sm_61 ubatch = %d, want 512", got)
+	}
+
+	if !PreferLayerSplit(GPUFamilyPascalFP16, true) {
+		t.Errorf("sm_60 MoE should prefer layer split")
+	}
+	if PreferLayerSplit(GPUFamilyPascalFP16, false) {
+		t.Errorf("sm_60 dense should prefer tensor split")
+	}
+	if PreferLayerSplit(GPUFamilyPascalDP4A, true) {
+		t.Errorf("sm_61 MoE should keep tensor split")
+	}
+
+	if !PreferF16KV(GPUFamilyPascalFP16, false) {
+		t.Errorf("sm_60 non-MTP should prefer f16 KV")
+	}
+	if PreferF16KV(GPUFamilyPascalFP16, true) {
+		t.Errorf("sm_60 with MTP should not force f16 KV")
+	}
+	if PreferF16KV(GPUFamilyPascalDP4A, false) {
+		t.Errorf("sm_61 should not force f16 KV")
 	}
 }

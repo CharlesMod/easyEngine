@@ -9,6 +9,7 @@ import (
 
 	"github.com/CharlesMod/easyEngine/core/fit"
 	"github.com/CharlesMod/easyEngine/plan"
+	"github.com/CharlesMod/easyEngine/probe"
 	"github.com/CharlesMod/easyEngine/probe/gpusense"
 )
 
@@ -26,11 +27,15 @@ type CardInfo struct {
 	UsedMiB  int    `json:"used_mib"` // -1 unknown
 	// FreeMiB is what a model may take on it now: the total less others, the host's share and
 	// the margin (the reserve below), as the plan counts it.
-	FreeMiB   int                `json:"free_mib"`
-	Reserve   gpusense.Reserve   `json:"reserve"`
-	Engine    bool               `json:"engine"`          // the engine's own mind runs here (or would)
-	Minds     []string           `json:"minds,omitempty"` // the minds (POST /engine/v1/minds) laid on it
-	Processes []gpusense.Process `json:"processes"`
+	FreeMiB    int                `json:"free_mib"`
+	Reserve    gpusense.Reserve   `json:"reserve"`
+	Engine     bool               `json:"engine"`          // the engine's own mind runs here (or would)
+	Minds      []string           `json:"minds,omitempty"` // the minds (POST /engine/v1/minds) laid on it
+	Processes  []gpusense.Process `json:"processes"`
+	PeakBWGbps float64            `json:"peak_bw_gbps,omitempty"`
+	MemUtilPct *int               `json:"mem_util_pct,omitempty"`
+	PCIeGen    int                `json:"pcie_gen,omitempty"`
+	PCIeWidth  int                `json:"pcie_width,omitempty"`
 }
 
 // CardsInfo is GET /engine/v1/cards.
@@ -71,6 +76,11 @@ func (s *Supervisor) Cards(ctx context.Context) (CardsInfo, error) {
 	s.mu.Unlock()
 	on := s.minds.byCard()
 	out := CardsInfo{Cards: []CardInfo{}, Engine: engine}
+	hw, _ := s.Hardware(ctx, false)
+	gpuByIdx := map[int]probe.GPU{}
+	for _, g := range hw.GPUs {
+		gpuByIdx[g.Index] = g
+	}
 	for _, i := range idx {
 		sum, ok := sums[i]
 		if !ok {
@@ -81,9 +91,18 @@ func (s *Supervisor) Cards(ctx context.Context) (CardsInfo, error) {
 		if procs == nil {
 			procs = []gpusense.Process{}
 		}
-		out.Cards = append(out.Cards, CardInfo{Index: i, Name: a.Name, UUID: a.UUID, PCI: a.PCI,
+		ci := CardInfo{Index: i, Name: a.Name, UUID: a.UUID, PCI: a.PCI,
 			TotalMiB: sum.Reserve.TotalMiB, UsedMiB: a.UsedMiB, FreeMiB: sum.FreeForModelMiB, Reserve: sum.Reserve,
-			Engine: i == engine, Minds: on[i], Processes: procs})
+			Engine: i == engine, Minds: on[i], Processes: procs, PeakBWGbps: probe.PeakBandwidthGBs(a.Name)}
+		if hg, ok := gpuByIdx[i]; ok {
+			if hg.PeakBWGbps > 0 {
+				ci.PeakBWGbps = hg.PeakBWGbps
+			}
+			ci.MemUtilPct = hg.MemUtilPct
+			ci.PCIeGen = hg.PCIeGen
+			ci.PCIeWidth = hg.PCIeWidth
+		}
+		out.Cards = append(out.Cards, ci)
 	}
 	return out, nil
 }
@@ -157,6 +176,9 @@ type FitAnswer struct {
 	Basis     fit.Basis `json:"basis"`
 	Alone     []CardFit `json:"alone"`
 	Across    *CardFit  `json:"across,omitempty"`
+
+	moe              bool
+	activeWeightsMiB float64
 }
 
 // ErrNoFitModel is a FitAsk that names no model the engine can read.
@@ -202,6 +224,51 @@ func fitWants(a FitAsk) fit.Wants {
 	return fit.Wants{Slots: a.Slots, MinSlots: a.Slots, CtxMax: a.Ctx, CtxFloor: floor, KVType: a.KVType, Whole: true, MinTPS: -1}
 }
 
+// activeWeightsMiB estimates the GPU weight bytes streamed per decoded token (MiB).
+// For MoE models it adds dense weights plus active routed expert fraction; for dense models
+// it uses the full dense weight size.
+func activeWeightsMiB(path string, fp fit.Footprint) float64 {
+	if path != "" {
+		if info, err := plan.ReadInfo(path); err == nil {
+			if info.NExpert > 0 && info.NExpertUsed > 0 && info.ExpertBytes > 0 {
+				active := float64(info.DenseBytes) + float64(info.ExpertBytes)*(float64(info.NExpertUsed)/float64(info.NExpert))
+				if active > 0 {
+					return active / (1 << 20)
+				}
+			}
+			if info.DenseBytes > 0 {
+				return float64(info.DenseBytes) / (1 << 20)
+			}
+		}
+	}
+	if !fp.MoE && fp.WeightsMiB > 0 {
+		return fp.WeightsMiB
+	}
+	return 0
+}
+
+// targetGPUFamily returns the GPUFamily of the first target card for a FitAsk.
+func targetGPUFamily(a FitAsk, idx []int, pic gpusense.Picture, hw probe.Hardware) GPUFamily {
+	cardIdx := -1
+	if len(a.Cards) > 0 {
+		cardIdx = a.Cards[0]
+	} else if len(idx) > 0 {
+		cardIdx = idx[0]
+	}
+	if cardIdx < 0 {
+		return GPUFamilyOther
+	}
+	for _, g := range hw.GPUs {
+		if g.Index == cardIdx {
+			return ClassifyGPU(g)
+		}
+	}
+	if ad, ok := adapterOf(pic.Adapters, cardIdx); ok {
+		return ClassifyGPU(probe.GPU{Index: ad.Index, Vendor: ad.Vendor, Name: ad.Name})
+	}
+	return GPUFamilyOther
+}
+
 // Fit is POST /engine/v1/fit.
 func (s *Supervisor) Fit(ctx context.Context, a FitAsk) (FitAnswer, error) {
 	if a.Slots <= 0 {
@@ -210,25 +277,46 @@ func (s *Supervisor) Fit(ctx context.Context, a FitAsk) (FitAnswer, error) {
 	if a.Ctx <= 0 {
 		a.Ctx = 8192
 	}
+	pic, sums, idx, err := s.cardsNow(ctx)
+	if err != nil {
+		return FitAnswer{}, err
+	}
+	hw, _ := s.Hardware(ctx, false)
+
 	if a.KVType == "" {
 		s.mu.Lock()
-		a.KVType = s.st.KVType
+		fallbackKV := s.st.KVType
 		s.mu.Unlock()
-		if a.KVType == "" {
-			a.KVType = "q4_0"
+		if fallbackKV == "" {
+			fallbackKV = "q4_0"
 		}
+		// On sm_60 (Tesla P100) without MTP, quantized KV triggers slow emulated dp4a; prefer
+		// f16 KV whenever the requested shape fits, falling back cleanly when VRAM is tight.
+		if PreferF16KV(targetGPUFamily(a, idx, pic, hw), a.mtp) && fallbackKV != "f16" {
+			f16Ask := a
+			f16Ask.KVType = "f16"
+			if ansF16, ferr := s.fitWithKV(f16Ask, hw, sums, idx); ferr == nil {
+				cf := ansF16.Across
+				if len(ansF16.Alone) > 0 {
+					cf = &ansF16.Alone[0]
+				}
+				if cf != nil && cf.Fits == "yes" {
+					return ansF16, nil
+				}
+			}
+		}
+		a.KVType = fallbackKV
 	}
+	return s.fitWithKV(a, hw, sums, idx)
+}
+
+func (s *Supervisor) fitWithKV(a FitAsk, hw probe.Hardware, sums map[int]gpusense.GPUSummary, idx []int) (FitAnswer, error) {
 	fp, id, path, err := s.footprintFor(a.Model, a.Path, a.KVType)
 	if err != nil {
 		return FitAnswer{}, err
 	}
 	fp = s.mtpSeed(fp, path, a)
 	fp = moeOffloadSeed(fp, a)
-	_, sums, idx, err := s.cardsNow(ctx)
-	if err != nil {
-		return FitAnswer{}, err
-	}
-	hw, _ := s.Hardware(ctx, false)
 	room := func(i int) (fit.Room, bool) {
 		sum, ok := sums[i]
 		if !ok {
@@ -243,7 +331,11 @@ func (s *Supervisor) Fit(ctx context.Context, a FitAsk) (FitAnswer, error) {
 		}
 		return r, true
 	}
-	ans := FitAnswer{Model: id, Path: path, Ctx: a.Ctx, Slots: a.Slots, KVType: a.KVType, Estimated: fp.Estimated, Basis: fit.Predicted, Alone: []CardFit{}}
+	ans := FitAnswer{
+		Model: id, Path: path, Ctx: a.Ctx, Slots: a.Slots, KVType: a.KVType,
+		Estimated: fp.Estimated, Basis: fit.Predicted, Alone: []CardFit{},
+		moe: fp.MoE, activeWeightsMiB: activeWeightsMiB(path, fp),
+	}
 	sets := [][]int{}
 	if len(a.Cards) > 0 {
 		sets = append(sets, a.Cards)

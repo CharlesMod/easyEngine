@@ -300,7 +300,8 @@ func effectiveNCpuMoe(args []string, h *Help) int {
 // moeCacheArgs returns --moe-cache-mib flags for partial-offload MoE runs (nCpuMoe > 0) when the
 // server supports it and splitMode is not "tensor" (upstream llama.cpp forbids combining them).
 // wantMiB < 0 disables caching, > 0 requests an explicit size, and 0 auto-budgets 60% of free
-// headroom above a 384 MiB cuBLAS/CUDA-graph reserve (rounded to 64 MiB steps, minimum 128 MiB).
+// headroom above a 768 MiB cuBLAS/CUDA-graph/layered-prefill reserve (rounded to 64 MiB steps,
+// minimum 128 MiB; requires >= 1024 MiB total free headroom).
 func moeCacheArgs(wantMiB, nCpuMoe int, splitMode string, headroomMiB int, known map[string]bool) []string {
 	if known == nil || !known["--moe-cache-mib"] {
 		return nil
@@ -310,7 +311,7 @@ func moeCacheArgs(wantMiB, nCpuMoe int, splitMode string, headroomMiB int, known
 	}
 	budget := wantMiB
 	if budget == 0 {
-		avail := headroomMiB - 384
+		avail := headroomMiB - 768
 		if avail < 256 {
 			return nil
 		}

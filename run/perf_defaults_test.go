@@ -184,9 +184,13 @@ func TestWithUBatchAndMoECacheArgs(t *testing.T) {
 		t.Fatalf("withUBatch clamped to -b 1024: got %q", got)
 	}
 
-	// Auto MoE cache budgeting: headroom 1384 -> avail 1000 (above 384 MiB reserve) -> 60% = 600 -> floor64 = 576.
-	if got := strings.Join(moeCacheArgs(0, 5, "none", 1384, known), " "); got != "--moe-cache-mib 576" {
+	// Auto MoE cache budgeting: headroom 1768 -> avail 1000 (above 768 MiB reserve) -> 60% = 600 -> floor64 = 576.
+	if got := strings.Join(moeCacheArgs(0, 5, "none", 1768, known), " "); got != "--moe-cache-mib 576" {
 		t.Fatalf("auto moeCacheArgs: got %q, want %q", got, "--moe-cache-mib 576")
+	}
+	// Tight headroom (727 MiB, below 768+256 MiB threshold) stays off so cuBLAS/layered-prefill never OOMs.
+	if got := moeCacheArgs(0, 5, "none", 727, known); len(got) != 0 {
+		t.Fatalf("tight headroom moeCacheArgs must stay off: %v", got)
 	}
 	// Explicit size.
 	if got := strings.Join(moeCacheArgs(1024, 5, "layer", 400, known), " "); got != "--moe-cache-mib 1024" {

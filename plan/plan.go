@@ -154,6 +154,10 @@ func PlanSensedDisk(c *catalog.Catalog, hw probe.Hardware, w fit.Wants, sum gpus
 		res.Backend = bs[0].ID
 	}
 	room := RoomForSensed(hw, sum, res.Backend)
+	if !room.NoGPU && !room.Unified {
+		// Pinned llama.cpp builds (b12651+) support --moe-cache-mib for discrete GPUs.
+		w.MoeCache = true
+	}
 	pin := PinDevice(sum, AccelOf(res.Backend), nil)
 	res.Device = &pin
 	bestYes, bestTight := [2]int{-1, -1}, [2]int{-1, -1} // [0] the models, [1] the last resorts
@@ -270,19 +274,27 @@ func cpuOnlyPick(vs []Verdict, room fit.Room) string {
 
 func verdictFor(fp fit.Footprint, s fit.Shape, w fit.Wants) (string, string) {
 	desc := fmt.Sprintf("%d slots x %d ctx", s.Slots, s.CtxPerSlot)
+	moeDesc := func() string {
+		if s.MoeCacheMiB > 0 {
+			return fmt.Sprintf("MoE GPU cache %d MiB (%d of %d expert layers in RAM)", s.MoeCacheMiB, s.NCpuMoe, fp.ExpertLayers)
+		}
+		return fmt.Sprintf("%d of %d expert layers in RAM", s.NCpuMoe, fp.ExpertLayers)
+	}
 	switch {
 	case s.CPUOnly:
 		return "tight", desc + ", CPU only (no usable GPU; estimate: no CPU speed was measured, expect it slow)"
 	case s.EstTPS > 0 && w.MinTPS > 0 && s.EstTPS < w.MinTPS:
-		return "tight", fmt.Sprintf("%s, %d of %d expert layers in RAM: about %.0f tok/s, under the %.0f floor (slow)", desc, s.NCpuMoe, fp.ExpertLayers, s.EstTPS, w.MinTPS)
+		return "tight", fmt.Sprintf("%s, %s: about %.0f tok/s, under the %.0f floor (slow)", desc, moeDesc(), s.EstTPS, w.MinTPS)
 	case s.Slots < w.Slots:
 		return "tight", fmt.Sprintf("only %d of %d slots, %d ctx each", s.Slots, w.Slots, s.CtxPerSlot)
 	case s.CtxPerSlot < 2*w.CtxFloor:
 		return "tight", desc + " (close to the floor)"
-	case fp.MoE && s.NCpuMoe*2 > fp.ExpertLayers:
-		return "tight", fmt.Sprintf("%s, %d of %d expert layers in RAM (slower)", desc, s.NCpuMoe, fp.ExpertLayers)
+	case fp.MoE && s.MoeCacheMiB > 0 && float64(s.MoeCacheMiB) < 0.50*float64(s.NCpuMoe)*fp.ExpertMiBPerLayer:
+		return "tight", fmt.Sprintf("%s, %s (slower)", desc, moeDesc())
+	case fp.MoE && s.MoeCacheMiB == 0 && s.NCpuMoe*2 > fp.ExpertLayers:
+		return "tight", fmt.Sprintf("%s, %s (slower)", desc, moeDesc())
 	case s.NCpuMoe > 0:
-		return "yes", fmt.Sprintf("%s, %d of %d expert layers in RAM", desc, s.NCpuMoe, fp.ExpertLayers)
+		return "yes", fmt.Sprintf("%s, %s", desc, moeDesc())
 	}
 	return "yes", desc + ", all on the GPU"
 }

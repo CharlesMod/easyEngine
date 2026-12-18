@@ -221,7 +221,7 @@ func mindCardArgsWithPolicy(shape fit.CardsShape, h *Help, splitMode string, pre
 	layerArgs := func() []string {
 		return fit.CardsArgs(shape)[len(fit.Args(shape.Shape)):]
 	}
-	if len(shape.Cards) <= 1 {
+	if len(shape.Cards) <= 1 || shape.MoeCacheMiB > 0 {
 		return layerArgs()
 	}
 	switch strings.ToLower(strings.TrimSpace(splitMode)) {
@@ -344,6 +344,8 @@ func sameFlagName(a, b string, h *Help) bool {
 			return "--n-cpu-moe"
 		case "--moe-cache-mib":
 			return "--moe-cache-mib"
+		case "--moe-cache-cpu-share":
+			return "--moe-cache-cpu-share"
 		case "--layered-prefill", "--no-layered-prefill", "-lp":
 			return "--layered-prefill"
 		case "-fa", "--flash-attn":
@@ -379,6 +381,8 @@ func mergeMindArgs(base, extra []string, h *Help) []string {
 	eg := group(extra)
 	dropTensorSplit := false
 	dropMoECache := false
+	hasExplicitMoECache := false
+	explicitZeroMoECache := false
 	for _, o := range eg {
 		if sameFlagName(o[0], "--split-mode", h) && len(o) >= 2 {
 			if o[1] == "tensor" || o[1] == "none" {
@@ -388,6 +392,21 @@ func mergeMindArgs(base, extra []string, h *Help) []string {
 				dropMoECache = true
 			}
 		}
+		if sameFlagName(o[0], "--moe-cache-mib", h) {
+			hasExplicitMoECache = true
+			if len(o) >= 2 && o[1] == "0" {
+				explicitZeroMoECache = true
+			}
+		}
+		if sameFlagName(o[0], "--n-cpu-moe", h) {
+			dropMoECache = true
+		}
+	}
+	if hasExplicitMoECache && !explicitZeroMoECache && !dropTensorSplit {
+		dropMoECache = false
+	}
+	if explicitZeroMoECache {
+		dropMoECache = true
 	}
 	var out []string
 	for _, g := range group(base) {
@@ -395,7 +414,7 @@ func mergeMindArgs(base, extra []string, h *Help) []string {
 		if dropTensorSplit && sameFlagName(g[0], "--tensor-split", h) {
 			drop = true
 		}
-		if dropMoECache && sameFlagName(g[0], "--moe-cache-mib", h) {
+		if dropMoECache && (sameFlagName(g[0], "--moe-cache-mib", h) || sameFlagName(g[0], "--moe-cache-cpu-share", h)) {
 			drop = true
 		}
 		for _, o := range eg {

@@ -138,10 +138,12 @@ type FitAsk struct {
 	// re-formed): it is not counted as another's.
 	CreditMiB int `json:"-"`
 	// what a mind adds to the footprint (run/mindfill.go): its MTP head's draft context, the draft's
-	// cache types, the -ub it is laid with, and any explicit --n-cpu-moe offload count
+	// cache types, the -ub it is laid with, and any explicit --n-cpu-moe / --moe-cache-mib sizing
 	mtp            bool
 	ub             int
 	nCpuMoe        int
+	moeCacheMiB    int
+	noMoeCache     bool
 	draftK, draftV string
 }
 
@@ -348,7 +350,7 @@ func (s *Supervisor) fitWithKV(a FitAsk, hw probe.Hardware, sums map[int]gpusens
 		}
 	}
 	for _, set := range sets {
-		cf := s.fitOn(fp, fitWants(a), set, room, path, a.nCpuMoe)
+		cf := s.fitOn(fp, fitWants(a), set, room, path, a.nCpuMoe, a.moeCacheMiB, a.noMoeCache)
 		if len(set) == 1 {
 			ans.Alone = append(ans.Alone, cf)
 		} else {
@@ -360,7 +362,7 @@ func (s *Supervisor) fitWithKV(a FitAsk, hw probe.Hardware, sums map[int]gpusens
 }
 
 // fitOn judges fp under w on the cards of set.
-func (s *Supervisor) fitOn(fp fit.Footprint, w fit.Wants, set []int, room func(int) (fit.Room, bool), path string, explicitNCpuMoe int) CardFit {
+func (s *Supervisor) fitOn(fp fit.Footprint, w fit.Wants, set []int, room func(int) (fit.Room, bool), path string, explicitNCpuMoe, explicitMoeCacheMiB int, disableMoeCache bool) CardFit {
 	cf := CardFit{Cards: append([]int(nil), set...)}
 	var rooms []fit.Room
 	for _, i := range set {
@@ -392,11 +394,13 @@ func (s *Supervisor) fitOn(fp fit.Footprint, w fit.Wants, set []int, room func(i
 	}
 	cf.Source = strings.TrimPrefix(cf.Source+fmt.Sprintf("; card %d MiB, others %d, host reserve %d, margin %d", rooms[0].VRAMTotal, rooms[0].Others, rooms[0].GameReserve, marginOf(rooms[0])), "; ")
 	cs, err := fit.ChooseCards(fp, rooms, set, w)
-	if err != nil && errors.Is(err, fit.ErrTooBig) && len(set) == 1 && fp.MoE && w.Whole && explicitNCpuMoe == 0 {
-		// Single-card MoE that does not fit whole: let fit.Choose offload only the minimum
-		// expert layers via --n-cpu-moe while keeping all dense/attention layers and KV on GPU.
+	if err != nil && errors.Is(err, fit.ErrTooBig) && len(set) == 1 && fp.MoE && w.Whole && explicitNCpuMoe == 0 && explicitMoeCacheMiB == 0 {
+		// Single-card MoE that does not fit whole: let fit.Choose offload expert layers (and use
+		// llama.cpp's dynamic GPU MoE cache when the installed build supports --moe-cache-mib)
+		// while keeping all dense/attention layers and KV on GPU.
 		wMoe := w
 		wMoe.Whole = false
+		wMoe.MoeCache = !disableMoeCache && s.supportsMoeCache()
 		if cand, cerr := fit.ChooseCards(fp, rooms, set, wMoe); cerr == nil && !cand.CPUOnly && cand.CPULayers == 0 {
 			cs, err = cand, nil
 		}

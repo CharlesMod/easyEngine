@@ -653,7 +653,7 @@ func (s *Supervisor) react() {
 			}
 		}
 		r := rr.sum.Reserve
-		s.logf("model needs %d MiB, the room leaves %d (others %d, host %d, margin %d): shrinking to %d x %d (moe %d)", need, vram, r.OthersMiB, r.HostMiB, r.MarginMiB, next.Slots, next.CtxPerSlot, next.NCpuMoe)
+		s.logf("model needs %d MiB, the room leaves %d (others %d, host %d, margin %d): shrinking to %s", need, vram, r.OthersMiB, r.HostMiB, r.MarginMiB, next)
 		if idle {
 			s.resize(ctx, srv, next, false)
 		} else {
@@ -689,7 +689,7 @@ func (s *Supervisor) react() {
 	}
 	w := s.wantsFor(srv.key)
 	if next, ok, err := fit.Grow(srv.fp, srv.shape, fresh.room, w); err == nil && ok && !s.atCeiling(srv.key, srv.fp, next) {
-		s.logf("idle with room: growing to %d x %d (moe %d)", next.Slots, next.CtxPerSlot, next.NCpuMoe)
+		s.logf("idle with room: growing to %s", next)
 		s.resize(ctx, srv, next, true)
 	}
 }

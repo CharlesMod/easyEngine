@@ -19,6 +19,10 @@ type TPSCurve struct {
 // time per token (which is linear in n: each CPU layer costs a fixed number of milliseconds), and
 // past the last point it extends the last segment's slope. ok is false for an empty curve.
 func (c *TPSCurve) At(n int) (float64, bool) {
+	return c.atFloat(float64(n))
+}
+
+func (c *TPSCurve) atFloat(n float64) (float64, bool) {
 	if c == nil {
 		return 0, false
 	}
@@ -30,7 +34,7 @@ func (c *TPSCurve) At(n int) (float64, bool) {
 	if len(p) == 1 {
 		return p[0].TPS, true
 	}
-	i := sort.Search(len(p), func(i int) bool { return p[i].NCpuMoe >= n })
+	i := sort.Search(len(p), func(i int) bool { return float64(p[i].NCpuMoe) >= n })
 	switch {
 	case i == 0:
 		i = 1
@@ -42,7 +46,7 @@ func (c *TPSCurve) At(n int) (float64, bool) {
 		return b.TPS, true
 	}
 	ta, tb := 1/a.TPS, 1/b.TPS
-	t := ta + (tb-ta)*float64(n-a.NCpuMoe)/float64(b.NCpuMoe-a.NCpuMoe)
+	t := ta + (tb-ta)*(n-float64(a.NCpuMoe))/float64(b.NCpuMoe-a.NCpuMoe)
 	if t <= 0 {
 		return p[0].TPS, true
 	}

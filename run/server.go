@@ -527,7 +527,7 @@ func (s *Supervisor) launchOnce(ctx context.Context, lc loadCtx, shape fit.Shape
 			if srv.measured > 0 {
 				basis = fit.Measured
 			}
-			s.shape = &ShapeInfo{Slots: shape.Slots, CtxPerSlot: shape.CtxPerSlot, NCpuMoe: shape.NCpuMoe, KVType: shape.KVType, VRAMMiB: firstPos(srv.measured, shape.VRAMMiB), VRAMBasis: basis}
+			s.shape = &ShapeInfo{Slots: shape.Slots, CtxPerSlot: shape.CtxPerSlot, NCpuMoe: shape.NCpuMoe, MoeCacheMiB: shape.MoeCacheMiB, MoeCacheCPUShare: shape.MoeCacheCPUShare, KVType: shape.KVType, VRAMMiB: firstPos(srv.measured, shape.VRAMMiB), VRAMBasis: basis}
 			s.retryable = false
 			s.rec.waitingFor = ""
 			s.tokS = 0

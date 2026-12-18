@@ -79,7 +79,7 @@ import (
 )
 
 var withValue = map[string]bool{
-	"-m": true, "-ngl": true, "--n-cpu-moe": true, "-np": true, "-c": true, "-ctk": true, "-ctv": true,
+	"-m": true, "-ngl": true, "--n-cpu-moe": true, "--moe-cache-mib": true, "--moe-cache-cpu-share": true, "-np": true, "-c": true, "-ctk": true, "-ctv": true,
 	"-fa": true, "--cache-reuse": true, "--host": true, "--port": true, "-a": true, "--reasoning": true,
 	"--alias": true, "--device": true, "--split-mode": true,
 	"--temp": true, "--top-k": true, "--top-p": true, "--min-p": true, "--repeat-penalty": true, "--dry-multiplier": true,
@@ -102,6 +102,8 @@ func helpText(hidden map[string]bool) string {
 		"-m,    --model FNAME           model path",
 		"-ngl,  --gpu-layers N          max. number of layers to store in VRAM",
 		"--n-cpu-moe N                  keep the MoE weights of the first N layers in CPU",
+		"--moe-cache-mib N              GPU cache size in MiB for host MoE experts (FAKELLAMA_MOE_CACHE: listed)",
+		"--moe-cache-cpu-share F        share of MoE cache misses computed on CPU (FAKELLAMA_MOE_CACHE: listed)",
 		"-np,   --parallel N            number of parallel sequences",
 		"-c,    --ctx-size N            size of the prompt context",
 		"-ctk,  --cache-type-k TYPE     KV cache data type for K",
@@ -140,7 +142,8 @@ func helpText(hidden map[string]bool) string {
 		"-mm,   --mmproj FILE           path to a multimodal projector file (FAKELLAMA_HIDE=--mmproj: unknown)",
 	}
 	for _, l := range lines {
-		skip := strings.Contains(l, "--cache-ram") && os.Getenv("FAKELLAMA_CACHE_RAM") == ""
+		skip := (strings.Contains(l, "--cache-ram") && os.Getenv("FAKELLAMA_CACHE_RAM") == "") ||
+			(strings.Contains(l, "--moe-cache-") && os.Getenv("FAKELLAMA_MOE_CACHE") == "")
 		for h := range hidden {
 			if strings.Contains(l, h+" ") || strings.HasSuffix(l, h) || strings.Contains(l, " "+h+",") {
 				skip = true
@@ -490,6 +493,15 @@ func main() {
 		if mmproj != "" { // the projector's load on the card (FAKELLAMA_MMPROJ_MIB)
 			pm, _ := strconv.Atoi(os.Getenv("FAKELLAMA_MMPROJ_MIB"))
 			mib += pm
+		}
+		if em, _ := strconv.ParseFloat(os.Getenv("FAKELLAMA_EXPERT_MIB"), 64); em > 0 {
+			if ncm, _ := strconv.Atoi(vals["--n-cpu-moe"]); ncm > 0 {
+				sched, _ := strconv.ParseFloat(os.Getenv("FAKELLAMA_MOE_SCHED_MIB"), 64)
+				mib = int(float64(mib) - em*float64(ncm) + sched)
+				if mc, _ := strconv.Atoi(vals["--moe-cache-mib"]); mc > 0 {
+					mib += mc
+				}
+			}
 		}
 		os.WriteFile(filepath.Join(ctl, fmt.Sprintf("vram.%d", os.Getpid())), []byte(strconv.Itoa(mib)), 0o644)
 	}

@@ -40,11 +40,13 @@ type Progress struct {
 
 // ShapeInfo is the running shape.
 type ShapeInfo struct {
-	Slots      int    `json:"slots"`
-	CtxPerSlot int    `json:"ctx_per_slot"`
-	NCpuMoe    int    `json:"n_cpu_moe"`
-	KVType     string `json:"kv_type"`
-	VRAMMiB    int    `json:"vram_mib"`
+	Slots            int     `json:"slots"`
+	CtxPerSlot       int     `json:"ctx_per_slot"`
+	NCpuMoe          int     `json:"n_cpu_moe"`
+	MoeCacheMiB      int     `json:"moe_cache_mib,omitempty"`
+	MoeCacheCPUShare float64 `json:"moe_cache_cpu_share,omitempty"`
+	KVType           string  `json:"kv_type"`
+	VRAMMiB          int     `json:"vram_mib"`
 	// VRAMBasis says whether VRAMMiB was read from the running server (measured) or is the
 	// planner's figure (predicted).
 	VRAMBasis fit.Basis `json:"vram_basis"`
@@ -626,9 +628,26 @@ func (s *Supervisor) wants() fit.Wants {
 	return w
 }
 
-// wantsFor applies the stored ctx cap of (model, device) to the profile's wants.
+// supportsMoeCache reports whether the installed llama-server build advertises --moe-cache-mib.
+func (s *Supervisor) supportsMoeCache() bool {
+	bin := ""
+	if in, ok := s.resolveInstall(); ok {
+		bin = in.bin
+	} else {
+		bin = s.anyServer()
+	}
+	if bin == "" {
+		return false
+	}
+	known := knownFlags(bin, s.cfg.ExtraEnv)
+	return known != nil && known["--moe-cache-mib"]
+}
+
+// wantsFor applies the stored ctx cap of (model, device) to the profile's wants, and enables
+// dynamic GPU MoE caching whenever the installed llama-server build supports --moe-cache-mib.
 func (s *Supervisor) wantsFor(key string) fit.Wants {
 	w := s.wants()
+	w.MoeCache = s.supportsMoeCache()
 	s.mu.Lock()
 	c := s.st.Book.Entries[key].CapCtxTotal
 	s.mu.Unlock()

@@ -142,3 +142,29 @@ Worked examples (desktop uses about 800 MiB; RAM 24 GB free):
 Caveats: one card, one llama.cpp build, one driver. Other cards move `fixed` by a few hundred MiB
 (CUDA context, allocator granularity); the margin covers that and `calibrate()` adjusts after the first
 healthy load. The speed curve is a lower bound for fewer than 3 slots.
+
+## Dynamic GPU MoE expert cache (`--moe-cache-mib`)
+
+Measured on `gemma4-rp-maxxed-Q3_K_XL` (30 expert layers, 7,376 MiB host experts) on the RTX 5080
+with `llama.cpp b13171-easy5` (`-ngl 999 -np 3 -c 24576 -ctk q4_0 -ctv q4_0 --no-kv-unified -fa on -b 4096 -ub 512 --layered-prefill`, official `temp=1.0` RP sampler, 2,109-token prefill + diverse multi-turn decode + 3-slot concurrent decode; verified within 2 MiB VRAM on `b12651-easy1`):
+
+| expert budget (% of 7.4 GiB) | config | peak VRAM | 2.1k prefill | warm 1-slot | 3-slot concurrent | hit rate (`ub<=8`) |
+|---|---|---:|---:|---:|---:|---:|
+| 80 % (~5.9 GiB) | static `--n-cpu-moe 6` | 9,224 MiB | 774 t/s | 60 t/s | 35 t/s | — |
+| 80 % (~5.9 GiB) | `--n-cpu-moe 30 --moe-cache-mib 5892` | 9,162 MiB | 463 t/s | 136 t/s | 90 t/s | 97.9 % |
+| 60 % (~4.4 GiB) | static `--n-cpu-moe 12` | 7,768 MiB | 547 t/s | 41 t/s | 18 t/s | — |
+| 60 % (~4.4 GiB) | `--n-cpu-moe 30 --moe-cache-mib 4419` | 7,688 MiB | 412 t/s | 82 t/s | 45 t/s | 93.6 % |
+| 50 % (~3.7 GiB) | `--n-cpu-moe 30 --moe-cache-mib 3682 --moe-cache-cpu-share 0.25` | 6,954 MiB | 423 t/s | 61 t/s | 30 t/s | 88.7 % |
+| 33 % (~2.5 GiB) | static `--n-cpu-moe 20` | 5,832 MiB | 340 t/s | 26 t/s | 16 t/s | — |
+| 33 % (~2.5 GiB) | `--n-cpu-moe 30 --moe-cache-mib 2455 --moe-cache-cpu-share 0.75` | 5,728 MiB | 416 t/s | 53 t/s | 22 t/s | 75.2 % |
+| 25 % (~1.8 GiB) | `--n-cpu-moe 30 --moe-cache-mib 1840 --moe-cache-cpu-share 0.75` | 5,114 MiB | 448 t/s | 46 t/s | 18 t/s | 66.3 % |
+| 17 % (~1.2 GiB) | static `--n-cpu-moe 25` vs `1228M` cache | 4,610 / 4,430 MiB | — | 23 vs 24 t/s | 12 vs 11 t/s | break-even |
+| 7 % (512 MiB) | static `--n-cpu-moe 30` vs `512M` cache | 3,256 / 3,744 MiB | — | 20 vs 11 t/s | 9 vs 4 t/s | thrashes |
+
+Rules baked into `core/fit/moecache.go` (enabled whenever the installed `llama-server` advertises `--moe-cache-mib`):
+
+- **VRAM model:** `vram(slots, ctx, n_cpu_moe) + moe_cache_mib` (matches measured VRAM within 16 MiB and stays 60-104 MiB under equal-budget static offload).
+- **Floor and alignment:** cache is quantized to 256 MiB steps (512 MiB hysteresis for pure cache `Grow` reshapes) and requires at least 22 % of offloaded expert bytes (and >= 1 expert layer) so low-VRAM cards fall back to plain `--n-cpu-moe` instead of thrashing.
+- **CPU miss share (`--moe-cache-cpu-share`):** `0.00` at >= 55 % cached, `0.25` at 45-55 %, `0.50` at 35-45 %, `0.75` at 22-35 % (cuts PCIe miss uploads in half and protects hot VRAM slots).
+- **Hybrid RAM fallback:** when host RAM holds fewer than all `ExpertLayers` (e.g. 16 GB RAM + 12 GB GPU), the planner moves `maxN` layers to RAM and caches those dynamically (measured 1.7-1.9x faster than static at 7.5 GiB RSS).
+- **Speed curve:** effective CPU layers `n_eff = (1 - frac)^1.5 * n_cpu_moe` interpolated on the existing `TPSCurve`.

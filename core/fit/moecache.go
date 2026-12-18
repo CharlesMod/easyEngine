@@ -92,9 +92,13 @@ func planMoeCache(fp fig, slots, ctx, nCache int, budget, block float64) (cacheM
 		return 0, 0, false
 	}
 	base := fp.vram(slots, ctx, nCache)
-	// Reserve one expert layer's worth of VRAM headroom (at least 256 MiB) for large-batch
-	// layered-prefill staging buffers so prefill never OOMs alongside a tight margin_mib.
+	// Reserve staging + cuBLAS handle/compute headroom so first-prompt cuBLAS
+	// initialization and large-batch layered-prefill never OOM alongside a tight
+	// margin_mib (especially on older Pascal/P100 cards with Flash Attention off).
 	stageHeadroom := math.Max(float64(moeCacheStepMiB), math.Ceil(fp.ExpertMiBPerLayer))
+	if budget >= 10000 {
+		stageHeadroom = math.Max(1024.0, math.Ceil(fp.ExpertMiBPerLayer)*2.5)
+	}
 	avail := budget - base - stageHeadroom
 	if avail < float64(minCache) {
 		return 0, 0, false

@@ -307,6 +307,11 @@ func (s *Supervisor) pickShape(ctx context.Context, a MindAsk, credit int) (int,
 	}
 	bestSlots := baseSlots
 	bestAns := ans
+	var baseShape *fit.Shape
+	if cf.Shape != nil {
+		sh := cf.Shape.Shape
+		baseShape = &sh
+	}
 	for n := baseSlots + 1; n <= slotMax; n++ {
 		q := a.FitAsk
 		q.Slots, q.Ctx, q.CtxFloor, q.CreditMiB = n, bestCtx, 0, credit
@@ -316,6 +321,9 @@ func (s *Supervisor) pickShape(ctx context.Context, a MindAsk, credit int) (int,
 		}
 		ccf := fitOf(cand)
 		if ccf == nil || ccf.Fits != "yes" {
+			break
+		}
+		if baseShape != nil && ccf.Shape != nil && autoSlotsDegradesMoE(*baseShape, ccf.Shape.Shape) {
 			break
 		}
 		bestSlots = n
@@ -328,6 +336,27 @@ func (s *Supervisor) pickShape(ctx context.Context, a MindAsk, credit int) (int,
 		}
 	}
 	return bestSlots, bestCtx, bestAns, nil
+}
+
+// autoSlotsDegradesMoE reports whether scaling slots from base to cand would
+// cannibalize GPU-resident expert layers or the GPU MoE expert cache to buy
+// idle extra KV slots.
+func autoSlotsDegradesMoE(base, cand fit.Shape) bool {
+	if cand.CPUOnly && !base.CPUOnly {
+		return true
+	}
+	if cand.CPULayers > base.CPULayers {
+		return true
+	}
+	if cand.NCpuMoe > base.NCpuMoe {
+		return true
+	}
+	if base.MoeCacheMiB > 0 && cand.NCpuMoe > 0 {
+		if cand.MoeCacheMiB < base.MoeCacheMiB || cand.MoeCacheCPUShare > base.MoeCacheCPUShare {
+			return true
+		}
+	}
+	return false
 }
 
 // StartMind is POST /engine/v1/minds. For an auto-fill mind whose laying ran out of memory

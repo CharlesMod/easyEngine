@@ -348,6 +348,10 @@ type Footprint struct {
 	DequantPerTokenMiB float64 `json:"dequant_per_token_mib"`
 	// WeightsMiB is the weights on the card with no expert moved (one allocation); 0 = unknown.
 	WeightsMiB float64 `json:"weights_mib"`
+	// TokenEmbdMiB is the size of an untied token_embd.weight lookup table (MiB) that can be
+	// moved to host RAM (-ot token_embd\.weight=CPU) on a near-miss VRAM fit without spilling
+	// transformer or expert layers. Always 0 when OutputTied is true (tied LM head stays on GPU).
+	TokenEmbdMiB float64 `json:"token_embd_mib,omitempty"`
 	// CtxTrain is the model's trained context from its header; 0 = unknown.
 	CtxTrain int `json:"ctx_train"`
 	// Consts is the set of measured constants the figures above were built with: Seed's is
@@ -450,6 +454,9 @@ type Shape struct {
 	// MoeCacheCPUShare is the share of MoE cache misses computed on the CPU (--moe-cache-cpu-share),
 	// in [0, 1]; 0 uses llama.cpp's default (upload all misses to the GPU cache).
 	MoeCacheCPUShare float64 `json:"moe_cache_cpu_share,omitempty"`
+	// OffloadEmbd places an untied token_embd.weight table on CPU (-ot token_embd\.weight=CPU)
+	// to recover VRAM on near-miss full-GPU fits without spilling transformer or expert layers.
+	OffloadEmbd bool `json:"offload_embd,omitempty"`
 }
 
 // CtxTotal is the -c value.
@@ -616,6 +623,9 @@ func SeedWith(info gguf.Info, kvType string, c Consts) (fp Footprint, notes []st
 		WeightsMiB:         float64(info.DenseBytes+info.ExpertBytes-info.HostBytes) / mib,
 		CtxTrain:           info.CtxTrain,
 		Consts:             &c,
+	}
+	if !info.OutputTied && info.TokenEmbdBytes > 0 {
+		fp.TokenEmbdMiB = float64(info.TokenEmbdBytes) / mib
 	}
 	if info.Estimated {
 		notes = append(notes, fmt.Sprintf("fit: %s: architecture not fully understood (%s); using a conservative KV estimate", info.Arch, info.Note))
@@ -888,6 +898,29 @@ func (fp fig) hostOK(room roomFig, n int) bool {
 	return !room.held || fp.cardHost(n) <= room.host
 }
 
+func (fp fig) hostOKEmbd(room roomFig, n int, offloadEmbd bool) bool {
+	return !room.held || fp.cardHost(n)+fp.embdSaved(offloadEmbd) <= room.host
+}
+
+const minOffloadEmbdMiB = 64
+
+func (fp fig) embdSaved(offloadEmbd bool) float64 {
+	if offloadEmbd && fp.TokenEmbdMiB > 0 {
+		return fp.TokenEmbdMiB
+	}
+	return 0
+}
+
+func (fp fig) canOffloadEmbd(room roomFig, w Wants, ram float64) bool {
+	if room.NoGPU || room.Unified || w.Whole || fp.TokenEmbdMiB < minOffloadEmbdMiB {
+		return false
+	}
+	if fp.TokenEmbdMiB > ram {
+		return false
+	}
+	return fp.hostOKEmbd(room, 0, true)
+}
+
 // hostShort is the refusal of a room whose free memory no card start of fp fits: the least such
 // start, with no expert moved. nil where one fits or the room holds starts to nothing.
 func (fp fig) hostShort(room roomFig) error {
@@ -1014,7 +1047,8 @@ func coherent(fp Footprint) error {
 		name string
 		v    float64
 	}{{"PerTokenMiB", fp.PerTokenMiB}, {"SWAPerTokenMiB", fp.SWAPerTokenMiB},
-		{"ComputePerTokenMiB", fp.ComputePerTokenMiB}, {"DequantPerTokenMiB", fp.DequantPerTokenMiB}} {
+		{"ComputePerTokenMiB", fp.ComputePerTokenMiB}, {"DequantPerTokenMiB", fp.DequantPerTokenMiB},
+		{"TokenEmbdMiB", fp.TokenEmbdMiB}} {
 		if math.IsNaN(f.v) || math.IsInf(f.v, 0) {
 			return &FigureError{Name: f.name, Rule: "is not a finite number"}
 		}
@@ -1194,7 +1228,16 @@ func (fp fig) largest(slots, ctxPerSlot, nCpuMoe int) float64 {
 
 // largestCached is largest with the separate GPU MoE cache allocation accounted for.
 func (fp fig) largestCached(slots, ctxPerSlot, nCpuMoe, moeCacheMiB int) float64 {
-	l := fp.largest(slots, ctxPerSlot, nCpuMoe)
+	return fp.largestEmbd(slots, ctxPerSlot, nCpuMoe, moeCacheMiB, false)
+}
+
+func (fp fig) largestEmbd(slots, ctxPerSlot, nCpuMoe, moeCacheMiB int, offloadEmbd bool) float64 {
+	weights := math.Max(fp.WeightsMiB-fp.ExpertMiBPerLayer*float64(nCpuMoe)-fp.embdSaved(offloadEmbd), 0)
+	_, grows := fp.perToken(false)
+	scratch := grows * float64(slots*ctxPerSlot)
+	cache := fp.kvAt(slots, ctxPerSlot, false) - scratch
+	compute := math.Max(fp.FixedMiB-fp.WeightsMiB, 0) + scratch
+	l := math.Max(weights, math.Max(cache, compute))
 	if nCpuMoe > 0 && moeCacheMiB > 0 {
 		l = math.Max(l, float64(moeCacheMiB))
 	}
@@ -1339,7 +1382,7 @@ func (fp Footprint) HostNeed(s Shape) (float64, error) {
 	if !st.fp.hostKnown() {
 		return 0, ErrNoHostFigure
 	}
-	return st.fp.cardHost(s.NCpuMoe) + st.fp.splitRAM(s.Slots, s.CtxPerSlot, s.CPULayers), nil
+	return st.fp.cardHost(s.NCpuMoe) + st.fp.embdSaved(s.OffloadEmbd) + st.fp.splitRAM(s.Slots, s.CtxPerSlot, s.CPULayers), nil
 }
 
 // Need is the predicted memory in MiB of shape s, priced at its own cache type: card memory and
@@ -1357,7 +1400,8 @@ func (fp Footprint) Need(s Shape) (vram, ram float64, err error) {
 	if s.CPULayers > 0 {
 		return st.fp.splitVRAM(s.Slots, s.CtxPerSlot, s.CPULayers), st.fp.splitRAM(s.Slots, s.CtxPerSlot, s.CPULayers), nil
 	}
-	return st.fp.vramCached(s.Slots, s.CtxPerSlot, s.NCpuMoe, s.MoeCacheMiB), st.fp.expertRAM(s.NCpuMoe), nil
+	return st.fp.vramCached(s.Slots, s.CtxPerSlot, s.NCpuMoe, s.MoeCacheMiB) - st.fp.embdSaved(s.OffloadEmbd),
+		st.fp.expertRAM(s.NCpuMoe) + st.fp.embdSaved(s.OffloadEmbd), nil
 }
 
 // Largest is the predicted largest single allocation in MiB of shape s on the card (see
@@ -1378,13 +1422,17 @@ func (fp Footprint) Largest(s Shape) (float64, error) {
 	if s.CPULayers > 0 {
 		return st.fp.splitLargest(s.Slots, s.CtxPerSlot, s.CPULayers), nil
 	}
-	return st.fp.largestCached(s.Slots, s.CtxPerSlot, s.NCpuMoe, s.MoeCacheMiB), nil
+	return st.fp.largestEmbd(s.Slots, s.CtxPerSlot, s.NCpuMoe, s.MoeCacheMiB, s.OffloadEmbd), nil
 }
 
 func ceilMiB(f float64) int { return int(math.Ceil(f)) }
 
 func (fp fig) shape(w Wants, slots, ctx, n int, cpuOnly bool) Shape {
-	s := Shape{Slots: slots, CtxPerSlot: ctx, NCpuMoe: n, KVType: w.KVType, CPUOnly: cpuOnly, VRAMBasis: Predicted, RAMBasis: Predicted,
+	return fp.shapeEmbd(w, slots, ctx, n, cpuOnly, false)
+}
+
+func (fp fig) shapeEmbd(w Wants, slots, ctx, n int, cpuOnly, offloadEmbd bool) Shape {
+	s := Shape{Slots: slots, CtxPerSlot: ctx, NCpuMoe: n, KVType: w.KVType, CPUOnly: cpuOnly, OffloadEmbd: !cpuOnly && offloadEmbd, VRAMBasis: Predicted, RAMBasis: Predicted,
 		ConstsBackend: fp.c.backend, ConstsCard: fp.c.card}
 	if cpuOnly {
 		s.NCpuMoe = 0
@@ -1393,11 +1441,12 @@ func (fp fig) shape(w Wants, slots, ctx, n int, cpuOnly bool) Shape {
 		s.Layers = fp.layers() // a split footprint's processor alone: every layer off the card (better)
 		return s
 	}
-	s.VRAMMiB = ceilMiB(fp.vram(slots, ctx, n))
-	s.RAMMiB = ceilMiB(fp.expertRAM(n))
+	saved := fp.embdSaved(s.OffloadEmbd)
+	s.VRAMMiB = ceilMiB(fp.vram(slots, ctx, n) - saved)
+	s.RAMMiB = ceilMiB(fp.expertRAM(n) + saved)
 	s.HostBasis = Unknown
 	if fp.hostKnown() {
-		s.HostMiB, s.HostBasis = ceilMiB(fp.cardHost(n)), Predicted
+		s.HostMiB, s.HostBasis = ceilMiB(fp.cardHost(n)+saved), Predicted
 	}
 	return s
 }
@@ -1511,7 +1560,7 @@ func (fp fig) need(s Shape) float64 {
 	if s.CPULayers > 0 {
 		return fp.splitVRAM(s.Slots, s.CtxPerSlot, s.CPULayers)
 	}
-	return fp.vramCached(s.Slots, s.CtxPerSlot, s.NCpuMoe, s.MoeCacheMiB)
+	return fp.vramCached(s.Slots, s.CtxPerSlot, s.NCpuMoe, s.MoeCacheMiB) - fp.embdSaved(s.OffloadEmbd)
 }
 
 // resolve fills the wants from the footprint (the trained context) and then every default. Only
@@ -1646,6 +1695,9 @@ func choose(fp fig, room roomFig, w Wants, budget, ram float64, enforceSpeed boo
 				return fp.vram(slots, c, n) <= budget && (block == 0 || fp.largest(slots, c, n) <= block)
 			}
 		}
+		okAtEmbd := func(c int) bool {
+			return fp.vram(slots, c, 0)-fp.embdSaved(true) <= budget && (block == 0 || fp.largestEmbd(slots, c, 0, 0, true) <= block)
+		}
 		// (1) all on GPU at the largest ctx, never under the floor (a cap may put ceil there).
 		if ctx, ok := maxCtx(max(ceil, w.CtxFloor), ceil, okAt(0)); ok {
 			return fp.shape(w, slots, ctx, 0, false), nil
@@ -1657,6 +1709,13 @@ func choose(fp fig, room roomFig, w Wants, budget, ram float64, enforceSpeed boo
 		}
 		if ctx, ok := maxCtx(half, ceil, okAt(0)); ok {
 			return fp.shape(w, slots, ctx, 0, false), nil
+		}
+		// (2b) near-miss escape hatch: move an untied token_embd.weight lookup table to CPU
+		// to keep every transformer/expert layer on GPU at >= half ctx with negligible speed cost.
+		if fp.canOffloadEmbd(room, w, ram) {
+			if ctx, ok := maxCtx(half, ceil, okAtEmbd); ok {
+				return fp.shapeEmbd(w, slots, ctx, 0, false, true), nil
+			}
 		}
 		// (3) MoE only: expert layers to RAM, as many as RAM allows, then the most ctx that fits;
 		// equal ctx goes to the fewer CPU layers.
@@ -1693,6 +1752,12 @@ func choose(fp fig, room roomFig, w Wants, budget, ram float64, enforceSpeed boo
 		// (4) ctx down to the floor (dense models, or MoE with nothing found above).
 		if ctx, ok := maxCtx(w.CtxFloor, ceil, okAt(0)); ok {
 			return fp.shape(w, slots, ctx, 0, false), nil
+		}
+		// (4b) near-miss escape hatch down to floor before dropping slots or spilling dense layers.
+		if fp.canOffloadEmbd(room, w, ram) {
+			if ctx, ok := maxCtx(w.CtxFloor, ceil, okAtEmbd); ok {
+				return fp.shapeEmbd(w, slots, ctx, 0, false, true), nil
+			}
 		}
 		// (5) fewer slots: next loop turn.
 	}
@@ -1780,7 +1845,10 @@ func better(a, b Shape) bool {
 		if a.NCpuMoe != b.NCpuMoe {
 			return a.NCpuMoe < b.NCpuMoe
 		}
-		return a.CtxPerSlot > b.CtxPerSlot
+		if a.CtxPerSlot != b.CtxPerSlot {
+			return a.CtxPerSlot > b.CtxPerSlot
+		}
+		return !a.OffloadEmbd && b.OffloadEmbd
 	}
 	moeTier := func(s Shape) int {
 		switch {
@@ -1801,7 +1869,10 @@ func better(a, b Shape) bool {
 	if a.MoeCacheMiB != b.MoeCacheMiB {
 		return a.MoeCacheMiB > b.MoeCacheMiB
 	}
-	return a.NCpuMoe < b.NCpuMoe
+	if a.NCpuMoe != b.NCpuMoe {
+		return a.NCpuMoe < b.NCpuMoe
+	}
+	return !a.OffloadEmbd && b.OffloadEmbd
 }
 
 // offCard ranks how much of a split footprint's model a shape runs off the card: 0 all on it (and
@@ -1939,11 +2010,13 @@ func StepDown(fp Footprint, cur Shape, room Room, w Wants) (Shape, error) {
 		cur.NCpuMoe = 0
 		cur.MoeCacheMiB = 0
 		cur.MoeCacheCPUShare = 0
+		cur.OffloadEmbd = false
 	}
 	if cur.CPUOnly {
 		cur.CPULayers = 0 // a caller's processor-alone shape moves no layer: it lays none on the card
 		cur.MoeCacheMiB = 0
 		cur.MoeCacheCPUShare = 0
+		cur.OffloadEmbd = false
 	}
 	if cur.CtxPerSlot > w.CtxFloor {
 		step := cur.CtxPerSlot / 16
@@ -1960,7 +2033,7 @@ func StepDown(fp Footprint, cur Shape, room Room, w Wants) (Shape, error) {
 		if !cur.CPUOnly && cur.NCpuMoe > 0 && cur.MoeCacheMiB > 0 {
 			return f.cachedShape(w, cur.Slots, ctx, cur.NCpuMoe, cur.MoeCacheMiB, cur.MoeCacheCPUShare), nil
 		}
-		return f.shape(w, cur.Slots, ctx, cur.NCpuMoe, cur.CPUOnly), nil
+		return f.shapeEmbd(w, cur.Slots, ctx, cur.NCpuMoe, cur.CPUOnly, cur.OffloadEmbd), nil
 	}
 	ram := st.room.ram
 	if !cur.CPUOnly && cur.NCpuMoe > 0 && cur.MoeCacheMiB > 0 {
@@ -1978,15 +2051,18 @@ func StepDown(fp Footprint, cur Shape, room Room, w Wants) (Shape, error) {
 			return s, nil
 		}
 	}
+	if !cur.CPUOnly && !cur.OffloadEmbd && cur.CPULayers == 0 && cur.NCpuMoe == 0 && f.canOffloadEmbd(st.room, w, ram) {
+		return f.shapeEmbd(w, cur.Slots, cur.CtxPerSlot, 0, false, true), nil
+	}
 	if !cur.CPUOnly && f.MoE && !st.room.Unified && !w.Whole && cur.NCpuMoe < f.ExpertLayers &&
-		f.expertRAM(cur.NCpuMoe+1) <= ram && f.hostOK(st.room, cur.NCpuMoe+1) {
-		return f.shape(w, cur.Slots, cur.CtxPerSlot, cur.NCpuMoe+1, false), nil
+		f.expertRAM(cur.NCpuMoe+1)+f.embdSaved(cur.OffloadEmbd) <= ram && f.hostOKEmbd(st.room, cur.NCpuMoe+1, cur.OffloadEmbd) {
+		return f.shapeEmbd(w, cur.Slots, cur.CtxPerSlot, cur.NCpuMoe+1, false, cur.OffloadEmbd), nil
 	}
 	if cur.Slots > w.MinSlots {
 		if cur.CPULayers > 0 {
 			return f.splitShape(w, cur.Slots-1, w.CtxFloor, cur.CPULayers), nil
 		}
-		return f.shape(w, cur.Slots-1, w.CtxFloor, cur.NCpuMoe, cur.CPUOnly), nil
+		return f.shapeEmbd(w, cur.Slots-1, w.CtxFloor, cur.NCpuMoe, cur.CPUOnly, cur.OffloadEmbd), nil
 	}
 	// At the floor with the least slots, whole on the card: the first split that needs less card.
 	startSplit := func() (Shape, error) {
@@ -2061,7 +2137,10 @@ func (fp fig) holds(room roomFig, s Shape) bool {
 	if s.CPUOnly {
 		return fp.allHost(s.Slots, s.CtxPerSlot) <= room.ram
 	}
-	if room.noBlock() || fp.need(s) > room.budget || !fp.hostOK(room, s.NCpuMoe) {
+	if room.noBlock() || fp.need(s) > room.budget || !fp.hostOKEmbd(room, s.NCpuMoe, s.OffloadEmbd) {
+		return false
+	}
+	if s.OffloadEmbd && fp.embdSaved(true)+fp.expertRAM(s.NCpuMoe) > room.ram {
 		return false
 	}
 	if s.CPULayers > 0 {
@@ -2070,7 +2149,7 @@ func (fp fig) holds(room roomFig, s Shape) bool {
 		}
 		return room.LargestBlock == 0 || fp.splitLargest(s.Slots, s.CtxPerSlot, s.CPULayers) <= float64(room.LargestBlock)
 	}
-	return room.LargestBlock == 0 || fp.largestCached(s.Slots, s.CtxPerSlot, s.NCpuMoe, s.MoeCacheMiB) <= float64(room.LargestBlock)
+	return room.LargestBlock == 0 || fp.largestEmbd(s.Slots, s.CtxPerSlot, s.NCpuMoe, s.MoeCacheMiB, s.OffloadEmbd) <= float64(room.LargestBlock)
 }
 
 // splitBelow is the walk's next split from cur (at its slots and ctx): the fewest layers on the CPU
@@ -2139,6 +2218,9 @@ func Args(s Shape) []string {
 			}
 		}
 	}
+	if s.OffloadEmbd && !s.CPUOnly {
+		a = append(a, "-ot", `token_embd\.weight=CPU`)
+	}
 	kv := runKV(s)
 	return append(a, "-ctk", kv, "-ctv", kv)
 }
@@ -2150,13 +2232,17 @@ func (s Shape) String() string {
 	if s.CPULayers > 0 {
 		return fmt.Sprintf("%dx%d %d/%d layers on CPU (vram %d MiB, ram %d MiB)", s.Slots, s.CtxPerSlot, s.CPULayers, s.Layers, s.VRAMMiB, s.RAMMiB)
 	}
+	embd := ""
+	if s.OffloadEmbd {
+		embd = " embd=CPU"
+	}
 	if s.NCpuMoe > 0 && s.MoeCacheMiB > 0 {
 		if s.MoeCacheCPUShare > 0 {
-			return fmt.Sprintf("%dx%d n-cpu-moe %d moe-cache %d MiB cpu-share %.2f (vram %d MiB, ram %d MiB)", s.Slots, s.CtxPerSlot, s.NCpuMoe, s.MoeCacheMiB, s.MoeCacheCPUShare, s.VRAMMiB, s.RAMMiB)
+			return fmt.Sprintf("%dx%d n-cpu-moe %d moe-cache %d MiB cpu-share %.2f%s (vram %d MiB, ram %d MiB)", s.Slots, s.CtxPerSlot, s.NCpuMoe, s.MoeCacheMiB, s.MoeCacheCPUShare, embd, s.VRAMMiB, s.RAMMiB)
 		}
-		return fmt.Sprintf("%dx%d n-cpu-moe %d moe-cache %d MiB (vram %d MiB, ram %d MiB)", s.Slots, s.CtxPerSlot, s.NCpuMoe, s.MoeCacheMiB, s.VRAMMiB, s.RAMMiB)
+		return fmt.Sprintf("%dx%d n-cpu-moe %d moe-cache %d MiB%s (vram %d MiB, ram %d MiB)", s.Slots, s.CtxPerSlot, s.NCpuMoe, s.MoeCacheMiB, embd, s.VRAMMiB, s.RAMMiB)
 	}
-	return fmt.Sprintf("%dx%d n-cpu-moe %d (vram %d MiB, ram %d MiB)", s.Slots, s.CtxPerSlot, s.NCpuMoe, s.VRAMMiB, s.RAMMiB)
+	return fmt.Sprintf("%dx%d n-cpu-moe %d%s (vram %d MiB, ram %d MiB)", s.Slots, s.CtxPerSlot, s.NCpuMoe, embd, s.VRAMMiB, s.RAMMiB)
 }
 
 // ---- calibration book ----
@@ -2240,6 +2326,8 @@ type Reading struct {
 	CPULayers int `json:"cpu_layers,omitempty"`
 	// MoeCacheMiB is the card shape's GPU MoE cache size (Shape.MoeCacheMiB).
 	MoeCacheMiB int `json:"moe_cache_mib,omitempty"`
+	// OffloadEmbd records whether token_embd.weight was offloaded to CPU for this reading.
+	OffloadEmbd bool `json:"offload_embd,omitempty"`
 }
 
 // of is whether the reading was taken from this shape: a card reading only of a card shape and a
@@ -2248,7 +2336,7 @@ type Reading struct {
 // shape's expert layers are not compared (it runs none off a card, Args).
 func (r Reading) of(s Shape) bool {
 	return r.CPUOnly == s.CPUOnly && r.Slots == s.Slots && r.CtxPerSlot == s.CtxPerSlot &&
-		(s.CPUOnly || (r.NCpuMoe == s.NCpuMoe && r.CPULayers == s.CPULayers && r.MoeCacheMiB == s.MoeCacheMiB)) && runKV(Shape{KVType: r.KVType}) == runKV(s)
+		(s.CPUOnly || (r.NCpuMoe == s.NCpuMoe && r.CPULayers == s.CPULayers && r.MoeCacheMiB == s.MoeCacheMiB && r.OffloadEmbd == s.OffloadEmbd)) && runKV(Shape{KVType: r.KVType}) == runKV(s)
 }
 
 // readingsOf is where the book keeps the readings of shapes like s: card or host.
@@ -2505,7 +2593,7 @@ func (b *Book) calibrate(key string, seed Footprint, s Shape, measuredMiB, hostM
 			rs = append(rs, r)
 		}
 	}
-	r := Reading{Slots: s.Slots, CtxPerSlot: s.CtxPerSlot, NCpuMoe: s.NCpuMoe, KVType: s.KVType, VRAMMiB: measuredMiB, HostMiB: hostMiB, CPULayers: s.CPULayers, MoeCacheMiB: s.MoeCacheMiB}
+	r := Reading{Slots: s.Slots, CtxPerSlot: s.CtxPerSlot, NCpuMoe: s.NCpuMoe, KVType: s.KVType, VRAMMiB: measuredMiB, HostMiB: hostMiB, CPULayers: s.CPULayers, MoeCacheMiB: s.MoeCacheMiB, OffloadEmbd: s.OffloadEmbd}
 	if s.CPUOnly {
 		r = Reading{Slots: s.Slots, CtxPerSlot: s.CtxPerSlot, KVType: s.KVType, CPUOnly: true, RAMMiB: measuredMiB}
 	}

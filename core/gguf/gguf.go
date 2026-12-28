@@ -83,6 +83,10 @@ type Info struct {
 	// (OutputTied: the head is token_embd.weight read a second time) token_embd.weight and the norm.
 	OutputBytes int64
 	OutputTied  bool
+	// TokenEmbdBytes is the byte size of token_embd.weight (0 when absent). When !OutputTied,
+	// token_embd.weight is a pure O(1) lookup table that can be offloaded to host RAM via
+	// -ot token_embd\.weight=CPU to recover VRAM with negligible decode overhead.
+	TokenEmbdBytes int64
 	// Estimated is set when the header lacked what the KV cost needs (unknown architecture):
 	// the numbers are a conservative guess (every layer full multi-head attention), and Note says
 	// what was assumed.
@@ -910,6 +914,7 @@ func (f *File) Info() (Info, error) {
 	}
 	in.ExpertLayers = len(exLayers)
 	in.OutputTied = !hasOut
+	in.TokenEmbdBytes = tokEmbd
 	if hasOut {
 		in.OutputBytes = outW + outNorm
 	} else {

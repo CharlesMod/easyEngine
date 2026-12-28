@@ -70,7 +70,34 @@ func TestDeriveCapabilitiesAndTopology(t *testing.T) {
 		{Vendor: "nvidia", Name: "Tesla P100-PCIE-16GB", ComputeCap: "6.0", PeakBWGbps: 732.2, PCIeGen: 3, PCIeWidth: 16, PCIeMaxGen: 3, PCIeMaxWidth: 16, NUMANode: &n1},
 	}
 	topo := AnalyzeTopology(epona)
-	if !topo.CrossSocket || topo.VRAMToPCIeRatio < 90 || topo.Fingerprint == "" {
+	if !topo.CrossSocket || topo.AllNVLink || topo.VRAMToPCIeRatio < 90 || topo.Fingerprint == "" {
 		t.Fatalf("epona topo = %+v", topo)
+	}
+
+	// Bidirectional NVLink pair: AllNVLink is true and fingerprint differs from PCIe-only.
+	nvlinkPair := []GPU{
+		{Index: 0, Vendor: "nvidia", Name: "NVIDIA RTX 3090", ComputeCap: "8.6", VRAMTotalMiB: 24576, PeakBWGbps: 936, PCIeGen: 4, PCIeWidth: 16, NVLinkPeers: []int{1}},
+		{Index: 1, Vendor: "nvidia", Name: "NVIDIA RTX 3090", ComputeCap: "8.6", VRAMTotalMiB: 24576, PeakBWGbps: 936, PCIeGen: 4, PCIeWidth: 16, NVLinkPeers: []int{0}},
+	}
+	pciePair := []GPU{
+		{Index: 0, Vendor: "nvidia", Name: "NVIDIA RTX 3090", ComputeCap: "8.6", VRAMTotalMiB: 24576, PeakBWGbps: 936, PCIeGen: 4, PCIeWidth: 16},
+		{Index: 1, Vendor: "nvidia", Name: "NVIDIA RTX 3090", ComputeCap: "8.6", VRAMTotalMiB: 24576, PeakBWGbps: 936, PCIeGen: 4, PCIeWidth: 16},
+	}
+	topoNVL := AnalyzeTopology(nvlinkPair)
+	topoPCIe := AnalyzeTopology(pciePair)
+	if !topoNVL.AllNVLink || topoPCIe.AllNVLink {
+		t.Fatalf("expected nvlink=%v pcie=%v", topoNVL.AllNVLink, topoPCIe.AllNVLink)
+	}
+	if topoNVL.Fingerprint == topoPCIe.Fingerprint {
+		t.Fatalf("NVLink and PCIe fingerprints must differ: %s", topoNVL.Fingerprint)
+	}
+
+	// Partial / asymmetric NVLink (only one direction or missing third peer) must keep AllNVLink false.
+	asym := []GPU{
+		{Index: 0, Vendor: "nvidia", Name: "NVIDIA A100", ComputeCap: "8.0", NVLinkPeers: []int{1}},
+		{Index: 1, Vendor: "nvidia", Name: "NVIDIA A100", ComputeCap: "8.0"},
+	}
+	if AnalyzeTopology(asym).AllNVLink {
+		t.Fatalf("asymmetric NVLink peers must not mark AllNVLink true")
 	}
 }

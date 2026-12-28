@@ -24,6 +24,7 @@ type GPUCapabilities struct {
 type TopologySummary struct {
 	CardCount       int     `json:"card_count"`
 	CrossSocket     bool    `json:"cross_socket"`
+	AllNVLink       bool    `json:"all_nvlink,omitempty"`
 	MinPCIeBWGbps   float64 `json:"min_pcie_bw_gbps,omitempty"`
 	MinPeakBWGbps   float64 `json:"min_peak_bw_gbps,omitempty"`
 	TotalPeakBWGbps float64 `json:"total_peak_bw_gbps,omitempty"`
@@ -224,10 +225,36 @@ func AnalyzeTopology(gpus []GPU) TopologySummary {
 		)
 	}
 	t.CrossSocket = len(numaSeen) > 1
+	t.AllNVLink = allPairsNVLink(gpus)
 	t.TotalPeakBWGbps = math.Round(t.TotalPeakBWGbps*10) / 10
 	if t.MinPeakBWGbps > 0 && t.MinPCIeBWGbps > 0 {
 		t.VRAMToPCIeRatio = math.Round((t.MinPeakBWGbps/t.MinPCIeBWGbps)*10) / 10
 	}
+	if t.AllNVLink {
+		fmt.Fprintln(h, "nvlink=all")
+	}
 	t.Fingerprint = hex.EncodeToString(h.Sum(nil))[:16]
 	return t
+}
+
+func allPairsNVLink(gpus []GPU) bool {
+	if len(gpus) <= 1 {
+		return false
+	}
+	hasPeer := func(peers []int, target int) bool {
+		for _, p := range peers {
+			if p == target {
+				return true
+			}
+		}
+		return false
+	}
+	for i := 0; i < len(gpus); i++ {
+		for j := i + 1; j < len(gpus); j++ {
+			if !hasPeer(gpus[i].NVLinkPeers, gpus[j].Index) || !hasPeer(gpus[j].NVLinkPeers, gpus[i].Index) {
+				return false
+			}
+		}
+	}
+	return true
 }

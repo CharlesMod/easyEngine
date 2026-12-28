@@ -3,6 +3,8 @@ package probe
 import (
 	"context"
 	"errors"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -37,11 +39,18 @@ func (f *fake) ReadFile(p string) ([]byte, error) {
 	return nil, errors.New("no file " + p)
 }
 func (f *fake) Glob(pattern string) ([]string, error) {
-	// only the drm pattern is used
 	var out []string
+	if pattern == "/sys/class/drm/card*/device" {
+		for p := range f.files {
+			if strings.HasPrefix(p, "/sys/class/drm/card") && strings.HasSuffix(p, "/device/vendor") {
+				out = append(out, strings.TrimSuffix(p, "/vendor"))
+			}
+		}
+		return out, nil
+	}
 	for p := range f.files {
-		if strings.HasPrefix(p, "/sys/class/drm/card") && strings.HasSuffix(p, "/device/vendor") {
-			out = append(out, strings.TrimSuffix(p, "/vendor"))
+		if ok, _ := filepath.Match(pattern, p); ok {
+			out = append(out, p)
 		}
 	}
 	return out, nil
@@ -267,5 +276,156 @@ func TestMeminfoFallback(t *testing.T) {
 	tot, av := ParseMeminfo("MemTotal: 2048 kB\nMemFree: 1024 kB\nCached: 512 kB\n")
 	if tot != 2 || av != 1 {
 		t.Errorf("%d %d", tot, av)
+	}
+}
+
+func TestLinuxCgroupV2MemoryClamping(t *testing.T) {
+	t.Setenv("EASY_ENGINE_HOME", t.TempDir())
+
+	// Container inside a nested slice: child has 8 GiB cap with 2 GiB used, parent has 12 GiB cap.
+	f := &fake{
+		goos: "linux", goarch: "amd64", cpus: 16,
+		files: map[string]string{
+			"/proc/meminfo":                                    meminfo, // ~31951 total, ~23551 avail
+			"/proc/cpuinfo":                                    cpuinfo,
+			"/proc/self/cgroup":                                "0::/system.slice/docker-abc.scope\n",
+			"/sys/fs/cgroup/system.slice/docker-abc.scope/memory.max":     "8589934592\n",  // 8192 MiB
+			"/sys/fs/cgroup/system.slice/docker-abc.scope/memory.current": "2147483648\n",  // 2048 MiB -> 6144 avail
+			"/sys/fs/cgroup/system.slice/memory.max":                      "12884901888\n", // 12288 MiB
+			"/sys/fs/cgroup/system.slice/memory.current":                  "1073741824\n",
+			"/sys/fs/cgroup/memory.max":                                   "max\n",
+		},
+	}
+	hw, err := ProbeWith(context.Background(), f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hw.RAMTotalMiB != 8192 || hw.RAMAvailMiB != 6144 {
+		t.Fatalf("nested cgroup clamp: got total=%d avail=%d, want 8192/6144", hw.RAMTotalMiB, hw.RAMAvailMiB)
+	}
+
+	// Ancestor tighter than child (child is "max", parent caps at 4 GiB with 3 GiB used -> 1024 avail).
+	f.files["/sys/fs/cgroup/system.slice/docker-abc.scope/memory.max"] = "max\n"
+	f.files["/sys/fs/cgroup/system.slice/memory.max"] = "4294967296\n"     // 4096 MiB
+	f.files["/sys/fs/cgroup/system.slice/memory.current"] = "3221225472\n" // 3072 MiB
+	hw, err = ProbeWith(context.Background(), f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hw.RAMTotalMiB != 4096 || hw.RAMAvailMiB != 1024 {
+		t.Fatalf("ancestor cgroup clamp: got total=%d avail=%d, want 4096/1024", hw.RAMTotalMiB, hw.RAMAvailMiB)
+	}
+
+	// Root cgroup mount (Docker default inside container namespace).
+	fRoot := &fake{
+		goos: "linux", goarch: "amd64", cpus: 8,
+		files: map[string]string{
+			"/proc/meminfo":                 meminfo,
+			"/proc/cpuinfo":                 cpuinfo,
+			"/proc/self/cgroup":             "0::/\n",
+			"/sys/fs/cgroup/memory.max":     "17179869184\n", // 16384 MiB
+			"/sys/fs/cgroup/memory.current": "1073741824\n",  // 1024 MiB -> 15360 avail
+		},
+	}
+	hw, err = ProbeWith(context.Background(), fRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hw.RAMTotalMiB != 16384 || hw.RAMAvailMiB != 15360 {
+		t.Fatalf("root cgroup clamp: got total=%d avail=%d, want 16384/15360", hw.RAMTotalMiB, hw.RAMAvailMiB)
+	}
+
+	// Traversal path in /proc/self/cgroup must be ignored safely.
+	fBad := &fake{
+		goos: "linux", goarch: "amd64", cpus: 8,
+		files: map[string]string{
+			"/proc/meminfo":     meminfo,
+			"/proc/cpuinfo":     cpuinfo,
+			"/proc/self/cgroup": "0::/../../etc\n",
+		},
+	}
+	hw, err = ProbeWith(context.Background(), fBad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hw.RAMTotalMiB != 31951 || hw.RAMAvailMiB != 23551 {
+		t.Fatalf("traversal path should not clamp: got %d/%d", hw.RAMTotalMiB, hw.RAMAvailMiB)
+	}
+}
+
+func TestLinuxCPUTopologyMultiCCDAndHybrid(t *testing.T) {
+	t.Setenv("EASY_ENGINE_HOME", t.TempDir())
+
+	// Dual-CCD Ryzen 9 9950X: 16 physical cores (32 SMT threads) split into two 8-core L3 CCDs.
+	files := map[string]string{
+		"/proc/meminfo": meminfo,
+		"/proc/cpuinfo": "processor\t: 0\nmodel name\t: AMD Ryzen 9 9950X 16-Core Processor\nflags\t: avx2\n",
+	}
+	for c := 0; c < 16; c++ {
+		for _, cpuID := range []int{c, c + 16} {
+			base := "/sys/devices/system/cpu/cpu" + strconv.Itoa(cpuID)
+			files[base+"/topology/physical_package_id"] = "0\n"
+			files[base+"/topology/core_id"] = strconv.Itoa(c) + "\n"
+			files[base+"/cache/index3/level"] = "3\n"
+			if c < 8 {
+				files[base+"/cache/index3/shared_cpu_list"] = "0-7,16-23\n"
+			} else {
+				files[base+"/cache/index3/shared_cpu_list"] = "8-15,24-31\n"
+			}
+		}
+	}
+	f := &fake{goos: "linux", goarch: "amd64", cpus: 32, files: files}
+	hw, err := ProbeWith(context.Background(), f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hw.PhysicalCores != 16 || hw.L3Cores != 8 || hw.HybridCPU {
+		t.Fatalf("dual-CCD Ryzen: got phys=%d l3=%d hybrid=%v, want 16/8/false", hw.PhysicalCores, hw.L3Cores, hw.HybridCPU)
+	}
+
+	// Single-CCD Ryzen 7 9800X3D: 8 physical cores, 1 L3 domain -> L3Cores stays 0.
+	filesSingle := map[string]string{
+		"/proc/meminfo": meminfo,
+		"/proc/cpuinfo": cpuinfo,
+	}
+	for c := 0; c < 8; c++ {
+		for _, cpuID := range []int{c, c + 8} {
+			base := "/sys/devices/system/cpu/cpu" + strconv.Itoa(cpuID)
+			filesSingle[base+"/topology/physical_package_id"] = "0\n"
+			filesSingle[base+"/topology/core_id"] = strconv.Itoa(c) + "\n"
+			filesSingle[base+"/cache/index3/level"] = "3\n"
+			filesSingle[base+"/cache/index3/shared_cpu_list"] = "0-15\n"
+		}
+	}
+	hwSingle, err := ProbeWith(context.Background(), &fake{goos: "linux", goarch: "amd64", cpus: 16, files: filesSingle})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hwSingle.PhysicalCores != 8 || hwSingle.L3Cores != 0 || hwSingle.HybridCPU {
+		t.Fatalf("single-CCD Ryzen: got phys=%d l3=%d hybrid=%v, want 8/0/false", hwSingle.PhysicalCores, hwSingle.L3Cores, hwSingle.HybridCPU)
+	}
+
+	// Intel hybrid P+E CPU detected via brand string and/or sysfs cpu_core+cpu_atom.
+	if !IsHybridCPU("Intel(R) Core(TM) i7-13700K") || !IsHybridCPU("Intel(R) Core(TM) Ultra 9 285K") {
+		t.Fatal("expected Intel 13th gen and Core Ultra to be detected as hybrid")
+	}
+	if IsHybridCPU("AMD Ryzen 9 9950X 16-Core Processor") || IsHybridCPU("Intel(R) Xeon(R) Gold 6148 CPU @ 2.40GHz") {
+		t.Fatal("non-hybrid CPU misclassified as hybrid")
+	}
+	fHybrid := &fake{
+		goos: "linux", goarch: "amd64", cpus: 24,
+		files: map[string]string{
+			"/proc/meminfo":            meminfo,
+			"/proc/cpuinfo":            "processor\t: 0\nmodel name\t: Intel(R) Core(TM) i7-13700K\nflags\t: avx2\n",
+			"/sys/devices/cpu_core/cpus": "0-15\n",
+			"/sys/devices/cpu_atom/cpus": "16-23\n",
+		},
+	}
+	hwHyb, err := ProbeWith(context.Background(), fHybrid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hwHyb.HybridCPU || hwHyb.L3Cores != 0 {
+		t.Fatalf("hybrid Intel: got hybrid=%v l3=%d, want true/0", hwHyb.HybridCPU, hwHyb.L3Cores)
 	}
 }

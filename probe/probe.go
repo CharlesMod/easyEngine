@@ -36,21 +36,25 @@ type GPU struct {
 	PCIeBWGbps     float64          `json:"pcie_bw_gbps,omitempty"`    // effective unidirectional PCIe payload bandwidth (GB/s); 0 unknown
 	PCIBusID       string           `json:"pci_bus_id,omitempty"`      // normalized PCI bus address ("0000:01:00.0"); empty unknown
 	NUMANode       *int             `json:"numa_node,omitempty"`       // Linux PCI NUMA node (0, 1, ... or -1 on single-socket); nil unknown
+	NVLinkPeers    []int            `json:"nvlink_peers,omitempty"`    // GPU indices with confirmed bidirectional NVLink P2P
 	Capabilities   *GPUCapabilities `json:"capabilities,omitempty"`    // derived hardware traits (FP16, DP4A, Tensor Cores, CUDA graphs, PDL)
 
 	sysfsPath string // unexported: lets Others re-read live use
 }
 
 type Hardware struct {
-	OS          string `json:"os"`
-	Arch        string `json:"arch"`
-	CPUName     string `json:"cpu_name"`
-	Cores       int    `json:"cores"`
-	AVX2        bool   `json:"avx2"`
-	RAMTotalMiB int    `json:"ram_total_mib"`
-	RAMAvailMiB int    `json:"ram_avail_mib"`
-	DiskFreeMiB int    `json:"disk_free_mib"` // on the data dir's filesystem
-	GPUs        []GPU  `json:"gpus"`
+	OS            string `json:"os"`
+	Arch          string `json:"arch"`
+	CPUName       string `json:"cpu_name"`
+	Cores         int    `json:"cores"`
+	PhysicalCores int    `json:"physical_cores,omitempty"` // distinct physical CPU cores (0 unknown)
+	L3Cores       int    `json:"l3_cores,omitempty"`       // physical cores per symmetric L3 CCD on multi-CCD CPUs (0 single/unknown)
+	HybridCPU     bool   `json:"hybrid_cpu,omitempty"`     // Intel hybrid P+E core architecture
+	AVX2          bool   `json:"avx2"`
+	RAMTotalMiB   int    `json:"ram_total_mib"`
+	RAMAvailMiB   int    `json:"ram_avail_mib"`
+	DiskFreeMiB   int    `json:"disk_free_mib"` // on the data dir's filesystem
+	GPUs          []GPU  `json:"gpus"`
 }
 
 // Sources is everything the probe reads from the machine.
@@ -125,6 +129,9 @@ func ProbeWith(ctx context.Context, s Sources) (Hardware, error) {
 						}
 						if gs[i].MaxMemClockMHz == 0 && specs[idx].MaxMemClockMHz > 0 {
 							gs[i].MaxMemClockMHz = specs[idx].MaxMemClockMHz
+						}
+						if len(specs[idx].NVLinkPeers) > 0 {
+							gs[i].NVLinkPeers = append([]int(nil), specs[idx].NVLinkPeers...)
 						}
 					}
 				}
@@ -371,10 +378,86 @@ func probeLinuxHost(s Sources, hw *Hardware) error {
 		return err
 	}
 	hw.RAMTotalMiB, hw.RAMAvailMiB = ParseMeminfo(string(mem))
+	hw.RAMTotalMiB, hw.RAMAvailMiB = clampLinuxCgroupMem(s, hw.RAMTotalMiB, hw.RAMAvailMiB)
 	if cpu, err := s.ReadFile("/proc/cpuinfo"); err == nil {
 		hw.CPUName, hw.AVX2 = ParseCPUInfo(string(cpu))
+		probeLinuxCPUTopology(s, hw, string(cpu))
+	} else {
+		probeLinuxCPUTopology(s, hw, "")
 	}
 	return nil
+}
+
+// clampLinuxCgroupMem clamps host RAM totals/availability to the tightest Linux cgroup v2
+// memory.max limit along the current process's cgroup hierarchy (containers, Docker, systemd slices).
+func clampLinuxCgroupMem(s Sources, totalMiB, availMiB int) (int, int) {
+	cg, err := s.ReadFile("/proc/self/cgroup")
+	if err != nil {
+		return totalMiB, availMiB
+	}
+	var rel string
+	found := false
+	for _, line := range strings.Split(string(cg), "\n") {
+		line = strings.TrimSpace(line)
+		if rest, ok := strings.CutPrefix(line, "0::"); ok {
+			rel = strings.TrimSpace(rest)
+			found = true
+			break
+		}
+	}
+	if !found {
+		return totalMiB, availMiB
+	}
+	// Reject traversal segments before building sysfs paths.
+	for _, seg := range strings.Split(rel, "/") {
+		if seg == ".." {
+			return totalMiB, availMiB
+		}
+	}
+	rel = strings.Trim(rel, "/")
+	var parts []string
+	if rel != "" {
+		parts = strings.Split(rel, "/")
+	}
+	const root = "/sys/fs/cgroup"
+	for depth := len(parts); depth >= 0; depth-- {
+		dir := root
+		if depth > 0 {
+			dir = root + "/" + strings.Join(parts[:depth], "/")
+		}
+		rawMax, err := s.ReadFile(dir + "/memory.max")
+		if err != nil {
+			continue
+		}
+		maxStr := strings.TrimSpace(string(rawMax))
+		if maxStr == "" || maxStr == "max" {
+			continue
+		}
+		limitBytes, err := strconv.ParseInt(maxStr, 10, 64)
+		if err != nil || limitBytes <= 0 {
+			continue
+		}
+		limitMiB := int(limitBytes / mib)
+		if totalMiB == 0 || limitMiB < totalMiB {
+			totalMiB = limitMiB
+		}
+		if rawCur, err := s.ReadFile(dir + "/memory.current"); err == nil {
+			if curBytes, err := strconv.ParseInt(strings.TrimSpace(string(rawCur)), 10, 64); err == nil && curBytes >= 0 {
+				headroomBytes := limitBytes - curBytes
+				if headroomBytes < 0 {
+					headroomBytes = 0
+				}
+				headroomMiB := int(headroomBytes / mib)
+				if headroomMiB < availMiB {
+					availMiB = headroomMiB
+				}
+			}
+		}
+		if availMiB > totalMiB {
+			availMiB = totalMiB
+		}
+	}
+	return totalMiB, availMiB
 }
 
 // ParseMeminfo returns MemTotal and MemAvailable (MemFree+Cached as a fallback) in MiB.
@@ -521,6 +604,12 @@ func probeDarwinHost(ctx context.Context, s Sources, hw *Hardware) error {
 			hw.AVX2 = strings.Contains(strings.ToUpper(string(f)), "AVX2")
 		}
 	}
+	if p, err := s.Run(ctx, "sysctl", "-n", "hw.physicalcpu"); err == nil {
+		if n, err := strconv.Atoi(strings.TrimSpace(string(p))); err == nil && n > 0 {
+			hw.PhysicalCores = n
+		}
+	}
+	hw.HybridCPU = IsHybridCPU(hw.CPUName)
 	return nil
 }
 
@@ -604,12 +693,13 @@ const windowsScript = `$ErrorActionPreference='SilentlyContinue';` +
 	`Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11cd-be10-08002be10318}\0*'|` +
 	`Where-Object{$_.DriverDesc -eq $n}|ForEach-Object{$v=[int64]$_.'HardwareInformation.qwMemorySize';if($v -gt $q){$q=$v}};` +
 	`[pscustomobject]@{name=$n;adapter_ram=[int64]$_.AdapterRAM;qw=$q}});` +
-	`[pscustomobject]@{cpu=$cpu.Name;cores=[int]$cpu.NumberOfLogicalProcessors;ram_total=[int64]$cs.TotalPhysicalMemory;` +
+	`[pscustomobject]@{cpu=$cpu.Name;cores=[int]$cpu.NumberOfLogicalProcessors;phys_cores=[int]$cpu.NumberOfCores;ram_total=[int64]$cs.TotalPhysicalMemory;` +
 	`ram_free_kb=[int64]$os.FreePhysicalMemory;gpus=$gp}|ConvertTo-Json -Depth 4 -Compress`
 
 type WindowsInfo struct {
 	CPU       string          `json:"cpu"`
 	Cores     int             `json:"cores"`
+	PhysCores int             `json:"phys_cores"`
 	RAMTotal  int64           `json:"ram_total"`
 	RAMFreeKB int64           `json:"ram_free_kb"`
 	GPUs      json.RawMessage `json:"gpus"` // array, or a single object in older PowerShell
@@ -656,6 +746,10 @@ func probeWindowsHost(ctx context.Context, s Sources, hw *Hardware) error {
 	if wi.Cores > 0 {
 		hw.Cores = wi.Cores
 	}
+	if wi.PhysCores > 0 {
+		hw.PhysicalCores = wi.PhysCores
+	}
+	hw.HybridCPU = IsHybridCPU(hw.CPUName)
 	hw.RAMTotalMiB = int(wi.RAMTotal / mib)
 	hw.RAMAvailMiB = int(wi.RAMFreeKB / 1024)
 	hw.AVX2 = hw.Arch == "amd64" // every x86-64 gaming CPU of the last decade; llama.cpp also self-detects

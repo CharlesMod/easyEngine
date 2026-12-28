@@ -494,14 +494,23 @@ func GenerateTuneCandidates(baseArgs, baseEnv []string, gpus []probe.GPU, shape 
 		var budgets []int
 		if stockMoECache > 0 {
 			budgets = append(budgets, 0) // test disabling cache
-		}
-		for _, pct := range []int{45, 75} {
-			if avail < 256 {
-				break
+			if smaller := (stockMoECache * 3 / 4) / 64 * 64; smaller >= 128 && smaller != stockMoECache {
+				budgets = append(budgets, smaller)
 			}
-			b := (avail * pct / 100) / 64 * 64
-			if b >= 128 && b != stockMoECache {
-				budgets = append(budgets, b)
+			if avail >= 256 {
+				if bigger := (stockMoECache + min(avail/2, 1024)) / 64 * 64; bigger > stockMoECache {
+					budgets = append(budgets, bigger)
+				}
+			}
+		} else {
+			for _, pct := range []int{45, 75} {
+				if avail < 256 {
+					break
+				}
+				b := (avail * pct / 100) / 64 * 64
+				if b >= 128 && b != stockMoECache {
+					budgets = append(budgets, b)
+				}
 			}
 		}
 		seenB := map[int]bool{stockMoECache: true}
@@ -927,6 +936,15 @@ func (s *Supervisor) Tune(ctx context.Context, req TuneRequest) (TuneReport, err
 		ModelKey:        filepath.Base(modelPath),
 	}
 
+	var help *Help
+	var known map[string]bool
+	if bin != "" {
+		help = helpOf(bin, s.cfg.ExtraEnv)
+		if help != nil {
+			known = help.Flags
+		}
+	}
+
 	// Derive a safe shape for the target model on the selected GPU(s).
 	kv := req.KVType
 	if kv == "" {
@@ -952,7 +970,14 @@ func (s *Supervisor) Tune(ctx context.Context, req TuneRequest) (TuneReport, err
 				NoGPU:     len(activeGPUs) == 0,
 				Unified:   len(activeGPUs) == 1 && activeGPUs[0].UnifiedMemory,
 			}
-			w := fit.Wants{Slots: req.Slots, MinSlots: 1, CtxMax: req.CtxPerSlot, CtxFloor: min(4096, req.CtxPerSlot), KVType: kv}
+			w := fit.Wants{
+				Slots:    req.Slots,
+				MinSlots: 1,
+				CtxMax:   req.CtxPerSlot,
+				CtxFloor: min(4096, req.CtxPerSlot),
+				KVType:   kv,
+				MoeCache: known != nil && known["--moe-cache-mib"],
+			}
 			if chosen, cerr := fit.Choose(seed, rm, w); cerr == nil {
 				shape = chosen
 				headroomMiB = max(0, totalVRAM-chosen.VRAMMiB)
@@ -960,14 +985,6 @@ func (s *Supervisor) Tune(ctx context.Context, req TuneRequest) (TuneReport, err
 		}
 	}
 
-	var help *Help
-	var known map[string]bool
-	if bin != "" {
-		help = helpOf(bin, s.cfg.ExtraEnv)
-		if help != nil {
-			known = help.Flags
-		}
-	}
 	baseArgs, _ := BuildArgs(modelPath, shape, "127.0.0.1", 0, "tune", known, nil)
 	if len(activeGPUs) > 0 && plan.AccelOf(backendTag) == "cuda" {
 		ub := RecommendedUBatchFor(activeGPUs[0], shape.CtxPerSlot, headroomMiB)
@@ -988,8 +1005,10 @@ func (s *Supervisor) Tune(ctx context.Context, req TuneRequest) (TuneReport, err
 	if al := AntiLagArgs(known, hw, shape); len(al) > 0 {
 		baseArgs = mergeMindArgs(baseArgs, al, help)
 	}
-	if mc := moeCacheArgs(0, shape.NCpuMoe, effectiveSplitMode(baseArgs, help), headroomMiB, known); len(mc) > 0 {
-		baseArgs = append(baseArgs, mc...)
+	if shape.MoeCacheMiB == 0 {
+		if mc := moeCacheArgs(0, shape.NCpuMoe, effectiveSplitMode(baseArgs, help), headroomMiB, known); len(mc) > 0 {
+			baseArgs = append(baseArgs, mc...)
+		}
 	}
 
 	baseEnv := append([]string{}, s.cfg.ExtraEnv...)

@@ -666,14 +666,7 @@ func (r *LlamaTuneRunner) Run(ctx context.Context, cand TuneCandidate, seed int)
 
 	var listening bool
 	asking := make(chan struct{}, 1)
-	sink.OnLine(func(l string) {
-		quiet.Heard()
-		if !listening && saysListening(l) {
-			listening = true
-		}
-		if !listening {
-			return
-		}
+	probeHealth := func() {
 		select {
 		case <-readyCh:
 			return
@@ -694,6 +687,40 @@ func (r *LlamaTuneRunner) Run(ctx context.Context, cand TuneCandidate, seed int)
 				}
 			}()
 		default:
+		}
+	}
+	var rqMu sync.Mutex
+	var rq *host.Silence
+	armReadyQuiet := func() {
+		// watchdog for silence: after 2s of quiet following any log line, probe /health once in case the listening line preceded readiness
+		rq = host.NewSilence(2*time.Second, func() {
+			rqMu.Lock()
+			rq = nil
+			rqMu.Unlock()
+			probeHealth()
+		})
+	}
+	defer func() {
+		rqMu.Lock()
+		if rq != nil {
+			rq.Stop()
+		}
+		rqMu.Unlock()
+	}()
+	sink.OnLine(func(l string) {
+		quiet.Heard()
+		if !listening && saysListening(l) {
+			listening = true
+		}
+		rqMu.Lock()
+		if rq == nil {
+			armReadyQuiet()
+		} else {
+			rq.Heard()
+		}
+		rqMu.Unlock()
+		if listening {
+			probeHealth()
 		}
 	})
 
@@ -862,6 +889,7 @@ func (s *Supervisor) Tune(ctx context.Context, req TuneRequest) (TuneReport, err
 		return TuneReport{}, err
 	}
 	var activeGPUs []probe.GPU
+	var inheritedCVD string
 	if len(req.Cards) > 0 {
 		for _, cid := range req.Cards {
 			for _, g := range hw.GPUs {
@@ -874,7 +902,13 @@ func (s *Supervisor) Tune(ctx context.Context, req TuneRequest) (TuneReport, err
 		if len(activeGPUs) == 0 {
 			return TuneReport{}, fmt.Errorf("requested cards %v not found in probed hardware", req.Cards)
 		}
-	} else {
+	} else if cvd := strings.TrimSpace(os.Getenv("CUDA_VISIBLE_DEVICES")); cvd != "" && cvd != "none" && cvd != "-1" {
+		// Respect an active GPU lease (e.g. Hive card.Arbiter / hive collab -card) so tune never
+		// expands onto unleased peer cards on multi-GPU hosts.
+		inheritedCVD = cvd
+		activeGPUs = selectGPUsFromCVD(ctx, hw.GPUs, cvd)
+	}
+	if len(activeGPUs) == 0 {
 		for _, g := range hw.GPUs {
 			if strings.EqualFold(g.Vendor, "nvidia") {
 				activeGPUs = append(activeGPUs, g)
@@ -960,11 +994,15 @@ func (s *Supervisor) Tune(ctx context.Context, req TuneRequest) (TuneReport, err
 
 	baseEnv := append([]string{}, s.cfg.ExtraEnv...)
 	if len(activeGPUs) > 0 && !activeGPUs[0].UnifiedMemory && plan.AccelOf(backendTag) == "cuda" {
-		ids := make([]string, len(activeGPUs))
-		for i, g := range activeGPUs {
-			ids[i] = strconv.Itoa(g.Index)
+		if inheritedCVD != "" {
+			baseEnv = append(baseEnv, "CUDA_DEVICE_ORDER=PCI_BUS_ID", "CUDA_VISIBLE_DEVICES="+inheritedCVD)
+		} else {
+			ids := make([]string, len(activeGPUs))
+			for i, g := range activeGPUs {
+				ids[i] = strconv.Itoa(g.Index)
+			}
+			baseEnv = append(baseEnv, "CUDA_DEVICE_ORDER=PCI_BUS_ID", "CUDA_VISIBLE_DEVICES="+strings.Join(ids, ","))
 		}
-		baseEnv = append(baseEnv, "CUDA_DEVICE_ORDER=PCI_BUS_ID", "CUDA_VISIBLE_DEVICES="+strings.Join(ids, ","))
 		if acc := GPUAccelForGPUs(activeGPUs, "cuda", baseEnv); len(acc.Env) > 0 {
 			baseEnv = append(baseEnv, acc.Env...)
 		}
@@ -989,4 +1027,52 @@ func (s *Supervisor) Tune(ctx context.Context, req TuneRequest) (TuneReport, err
 		return rep, fmt.Errorf("tune: failed saving tune.json: %w", err)
 	}
 	return rep, nil
+}
+
+// selectGPUsFromCVD resolves a CUDA_VISIBLE_DEVICES value (comma-separated integer indices or
+// GPU-... UUIDs) against probed GPUs so an external GPU lease is strictly honored.
+func selectGPUsFromCVD(ctx context.Context, gpus []probe.GPU, cvd string) []probe.GPU {
+	tokens := strings.Split(cvd, ",")
+	byIdx := map[int]probe.GPU{}
+	for _, g := range gpus {
+		if strings.EqualFold(g.Vendor, "nvidia") {
+			byIdx[g.Index] = g
+		}
+	}
+	var uuidToIdx map[string]int
+	var out []probe.GPU
+	seen := map[int]bool{}
+	for _, tok := range tokens {
+		tok = strings.TrimSpace(tok)
+		if tok == "" {
+			continue
+		}
+		if idx, err := strconv.Atoi(tok); err == nil {
+			if g, ok := byIdx[idx]; ok && !seen[idx] {
+				seen[idx] = true
+				out = append(out, g)
+			}
+			continue
+		}
+		if uuidToIdx == nil {
+			uuidToIdx = map[string]int{}
+			if raw, err := (probe.OSSources{}).Run(ctx, "nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader"); err == nil {
+				for _, line := range strings.Split(string(raw), "\n") {
+					f := strings.Split(strings.TrimSpace(line), ",")
+					if len(f) == 2 {
+						if idx, err := strconv.Atoi(strings.TrimSpace(f[0])); err == nil {
+							uuidToIdx[strings.TrimSpace(f[1])] = idx
+						}
+					}
+				}
+			}
+		}
+		if idx, ok := uuidToIdx[tok]; ok && !seen[idx] {
+			if g, ok := byIdx[idx]; ok {
+				seen[idx] = true
+				out = append(out, g)
+			}
+		}
+	}
+	return out
 }

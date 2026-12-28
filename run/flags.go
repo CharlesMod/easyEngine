@@ -164,6 +164,8 @@ func longName(f string) string {
 		return "--cache-type-k"
 	case "-ctv":
 		return "--cache-type-v"
+	case "-ot":
+		return "--override-tensor"
 	}
 	return f
 }
@@ -297,6 +299,72 @@ func effectiveNCpuMoe(args []string, h *Help) int {
 	return n
 }
 
+// RecommendedThreads returns topology-aware decode (-t) and batch (-tb) CPU thread counts
+// for hw and shape (0 means unknown / leave llama-server's default).
+//
+// Full-GPU runs spend almost no time on CPU and cap threads at min(physical, 8) (and within one
+// L3 cache domain when multi-CCD) so background inference never competes with games or desktop
+// apps. Partial CPU offload and CPU-only runs bind decode threads to one symmetric L3 CCD on
+// multi-CCD CPUs (avoiding cross-CCD Infinity Fabric stalls) and cap Intel hybrid P+E CPUs to
+// avoid E-core barrier stragglers; non-hybrid batch prefill (-tb) can still span physical cores.
+func RecommendedThreads(hw probe.Hardware, shape fit.Shape) (decode, batch int) {
+	phys := hw.PhysicalCores
+	if phys <= 0 {
+		if hw.Cores >= 2 {
+			phys = max(1, hw.Cores/2)
+		} else {
+			phys = hw.Cores
+		}
+	}
+	if phys <= 0 {
+		return 0, 0
+	}
+	fullGPU := !shape.CPUOnly && shape.NCpuMoe == 0 && shape.CPULayers == 0
+	if fullGPU {
+		t := min(phys, 8)
+		if hw.L3Cores >= 2 && hw.L3Cores < t {
+			t = hw.L3Cores
+		}
+		t = max(1, t)
+		return t, t
+	}
+	if hw.HybridCPU {
+		// Cap to avoid spilling ggml thread barriers onto slower E-cores.
+		t := max(1, min(phys, 8))
+		return t, t
+	}
+	if hw.L3Cores >= 2 && hw.L3Cores < phys {
+		// Decode is cache/latency-bound (one L3 CCD); prompt batch is compute-bound (all physical cores).
+		return hw.L3Cores, phys
+	}
+	return phys, phys
+}
+
+// AntiLagArgs returns anti-lag CPU scheduling flags (--poll 0 --prio 0) and topology-bounded
+// thread counts (-t / -tb) whenever known confirms the llama-server build supports them.
+// llama-server defaults to --poll 50 (busy-spin waiting between tokens), which steals CPU frame
+// time from games and co-resident workloads on the same host.
+func AntiLagArgs(known map[string]bool, hw probe.Hardware, shape fit.Shape) []string {
+	if known == nil {
+		return nil
+	}
+	var out []string
+	if known["--poll"] {
+		out = append(out, "--poll", "0")
+	}
+	if known["--prio"] {
+		out = append(out, "--prio", "0")
+	}
+	t, tb := RecommendedThreads(hw, shape)
+	if t > 0 && has(known, "-t", "--threads") {
+		out = append(out, "-t", strconv.Itoa(t))
+	}
+	if tb > 0 && has(known, "-tb", "--threads-batch") {
+		out = append(out, "-tb", strconv.Itoa(tb))
+	}
+	return out
+}
+
 // moeCacheArgs returns --moe-cache-mib flags for partial-offload MoE runs (nCpuMoe > 0) when the
 // server supports it and splitMode is not "tensor" (upstream llama.cpp forbids combining them).
 // wantMiB < 0 disables caching, > 0 requests an explicit size, and 0 auto-budgets 60% of free
@@ -352,6 +420,16 @@ func sameFlagName(a, b string, h *Help) bool {
 			return "--flash-attn"
 		case "-t", "--threads":
 			return "--threads"
+		case "-tb", "--threads-batch":
+			return "--threads-batch"
+		case "--poll":
+			return "--poll"
+		case "--prio":
+			return "--prio"
+		case "--prio-batch":
+			return "--prio-batch"
+		case "-ot", "--override-tensor":
+			return "--override-tensor"
 		case "-ctk", "--cache-type-k":
 			return "--cache-type-k"
 		case "-ctv", "--cache-type-v":

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/CharlesMod/easyEngine/core/fit"
 	"github.com/CharlesMod/easyEngine/probe"
 )
 
@@ -138,6 +139,29 @@ func GPUAccel(g probe.GPU, accel string, existingEnv []string) AccelPlan {
 	return AccelPlan{Family: fam, Env: env, Note: note}
 }
 
+// GPUAccelForGPUs computes automatic llama.cpp CUDA acceleration settings for a single GPU or
+// multi-GPU card set. Beyond GPUAccel's per-architecture flags, it enables GGML_CUDA_P2P=1
+// strictly when NVML has confirmed active bidirectional NVLink P2P between every pair in gpus
+// (never on PCIe or cross-socket UPI/QPI setups). Explicit env vars in existingEnv always win.
+func GPUAccelForGPUs(gpus []probe.GPU, accel string, existingEnv []string) AccelPlan {
+	if len(gpus) == 0 {
+		return AccelPlan{}
+	}
+	plan := GPUAccel(gpus[0], accel, existingEnv)
+	if accel == "cuda" && len(gpus) > 1 {
+		topo := probe.AnalyzeTopology(gpus)
+		if topo.AllNVLink && !hasEnvKey(existingEnv, "GGML_CUDA_P2P") && !hasEnvKey(plan.Env, "GGML_CUDA_P2P") {
+			plan.Env = append(plan.Env, "GGML_CUDA_P2P=1")
+			if plan.Note == "" {
+				plan.Note = "nvlink-p2p: GGML_CUDA_P2P=1"
+			} else {
+				plan.Note += " GGML_CUDA_P2P=1 (nvlink-p2p)"
+			}
+		}
+	}
+	return plan
+}
+
 // RecommendedUBatch returns an architecture-aware microbatch size (-ub) when the caller did not
 // pin one explicitly.
 func RecommendedUBatch(fam GPUFamily, ctxPerSlot, headroomMiB int) int {
@@ -200,13 +224,17 @@ func PreferLayerSplitFor(gpus []probe.GPU, moe bool) bool {
 	if !moe || len(gpus) <= 1 {
 		return false
 	}
+	topo := probe.AnalyzeTopology(gpus)
+	if topo.AllNVLink {
+		// Confirmed bidirectional NVLink provides high-bandwidth P2P AllReduce without PCIe stalls.
+		return false
+	}
 	for _, g := range gpus {
 		caps := probe.DeriveCapabilities(g)
 		if caps.HasFastFP16 && !caps.HasDP4A {
 			return true
 		}
 	}
-	topo := probe.AnalyzeTopology(gpus)
 	return topo.CrossSocket && topo.VRAMToPCIeRatio >= 50
 }
 
@@ -230,6 +258,13 @@ func PreferF16KVFor(g probe.GPU, hasMTP bool) bool {
 
 // GPUPolicyAudit summarizes the automatic detection and optimization decisions for a machine.
 type GPUPolicyAudit struct {
+	CPUName         string                `json:"cpu_name,omitempty"`
+	LogicalCores    int                   `json:"logical_cores,omitempty"`
+	PhysicalCores   int                   `json:"physical_cores,omitempty"`
+	L3Cores         int                   `json:"l3_cores,omitempty"`
+	HybridCPU       bool                  `json:"hybrid_cpu,omitempty"`
+	FullGPUThreads  int                   `json:"full_gpu_threads,omitempty"`
+	OffloadThreads  int                   `json:"offload_threads,omitempty"`
 	Topology        probe.TopologySummary `json:"topology"`
 	GPUs            []probe.GPU           `json:"gpus"`
 	AccelEnv        []string              `json:"accel_env,omitempty"`
@@ -258,7 +293,16 @@ func AuditHardware(hw probe.Hardware) GPUPolicyAudit {
 		accel = "cuda"
 	}
 	topo := probe.AnalyzeTopology(gpus)
+	fullT, _ := RecommendedThreads(hw, fit.Shape{})
+	offT, _ := RecommendedThreads(hw, fit.Shape{NCpuMoe: 1})
 	out := GPUPolicyAudit{
+		CPUName:        hw.CPUName,
+		LogicalCores:   hw.Cores,
+		PhysicalCores:  hw.PhysicalCores,
+		L3Cores:        hw.L3Cores,
+		HybridCPU:      hw.HybridCPU,
+		FullGPUThreads: fullT,
+		OffloadThreads: offT,
 		Topology:       topo,
 		GPUs:           gpus,
 		MoESplitMode:   "none",
@@ -275,7 +319,7 @@ func AuditHardware(hw probe.Hardware) GPUPolicyAudit {
 	primary := gpus[0]
 	out.Family = ClassifyGPU(primary)
 	if accel == "cuda" {
-		plan := GPUAccel(primary, "cuda", nil)
+		plan := GPUAccelForGPUs(gpus, "cuda", nil)
 		out.AccelEnv = plan.Env
 	}
 	if PreferF16KVFor(primary, false) {
@@ -292,7 +336,9 @@ func AuditHardware(hw probe.Hardware) GPUPolicyAudit {
 			out.MoESplitMode = "tensor"
 		}
 	}
-	if topo.CrossSocket {
+	if topo.AllNVLink {
+		out.Notes = append(out.Notes, "bidirectional NVLink P2P confirmed across all GPUs; GGML_CUDA_P2P=1 enabled")
+	} else if topo.CrossSocket {
 		out.Notes = append(out.Notes, fmt.Sprintf("cross-socket NUMA GPUs detected (min PCIe %.2f GB/s, VRAM/PCIe %.1fx); GGML_CUDA_P2P kept off", topo.MinPCIeBWGbps, topo.VRAMToPCIeRatio))
 	}
 	for _, g := range gpus {

@@ -23,6 +23,7 @@ func (k TuneKey) String() string {
 // TuneEntry records the empirically fastest stable launch parameters discovered for a TuneKey.
 type TuneEntry struct {
 	Key            TuneKey   `json:"key"`
+	Winner         string    `json:"winner,omitempty"`
 	SplitMode      string    `json:"split_mode,omitempty"`
 	UBatch         int       `json:"ubatch,omitempty"`
 	KVType         string    `json:"kv_type,omitempty"`
@@ -31,8 +32,12 @@ type TuneEntry struct {
 	Env            []string  `json:"env,omitempty"`
 	PrefillTokS    float64   `json:"prefill_tok_s,omitempty"`
 	DecodeTokS     float64   `json:"decode_tok_s,omitempty"`
+	BaselineTokS   float64   `json:"baseline_tok_s,omitempty"`
+	SpeedupPct     float64   `json:"speedup_pct,omitempty"`
+	ProbeDigest    string    `json:"probe_digest,omitempty"`
 	BWEffPct       float64   `json:"bw_eff_pct,omitempty"`
 	PeakVRAMMiB    int       `json:"peak_vram_mib,omitempty"`
+	LoadFailed     bool      `json:"load_failed,omitempty"`
 	TunedAt        time.Time `json:"tuned_at"`
 }
 
@@ -66,7 +71,7 @@ func LoadTuneStore(dataDir string) *TuneStore {
 	return st
 }
 
-// Lookup returns the saved TuneEntry for key when present.
+// Lookup returns the saved TuneEntry for key when present and not latched as LoadFailed.
 func (st *TuneStore) Lookup(key TuneKey) (TuneEntry, bool) {
 	if st == nil {
 		return TuneEntry{}, false
@@ -74,7 +79,50 @@ func (st *TuneStore) Lookup(key TuneKey) (TuneEntry, bool) {
 	st.mu.RLock()
 	defer st.mu.RUnlock()
 	e, ok := st.entries[key.String()]
-	return e, ok
+	if !ok || e.LoadFailed {
+		return TuneEntry{}, false
+	}
+	return e, true
+}
+
+// MarkLoadFailed latches LoadFailed=true for key in tune.json so a tuned profile that failed
+// during startup is never re-applied until re-tuned or reset.
+func (st *TuneStore) MarkLoadFailed(key TuneKey) error {
+	if st == nil {
+		return nil
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	k := key.String()
+	e, ok := st.entries[k]
+	if !ok {
+		return nil
+	}
+	e.LoadFailed = true
+	st.entries[k] = e
+	return st.saveLocked()
+}
+
+// Delete removes one key from tune.json.
+func (st *TuneStore) Delete(key TuneKey) error {
+	if st == nil {
+		return nil
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	delete(st.entries, key.String())
+	return st.saveLocked()
+}
+
+// Reset clears every entry from tune.json.
+func (st *TuneStore) Reset() error {
+	if st == nil {
+		return nil
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.entries = map[string]TuneEntry{}
+	return st.saveLocked()
 }
 
 // Record stores e and atomically writes tune.json.

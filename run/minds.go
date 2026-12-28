@@ -806,11 +806,11 @@ func (s *Supervisor) startMind(ctx context.Context, a MindAsk) (Mind, error) {
 	if samplerID == "" {
 		notes = append(notes, "no catalogue model matches the file's name: no sampler at launch, X-Easy-Sampler passes through")
 	}
+	hw, herr := s.Hardware(ctx, false)
 	var primaryGPU probe.GPU
 	var activeGPUs []probe.GPU
 	var hasPrimaryGPU bool
 	if !metal {
-		hw, herr := s.Hardware(ctx, false)
 		for idxPos, cid := range a.Cards {
 			if ad, ok := adapterOf(pic.Adapters, cid); ok {
 				g := probe.GPU{Index: ad.Index, Vendor: ad.Vendor, Name: ad.Name, VRAMTotalMiB: ad.DedicatedMiB, PeakBWGbps: probe.PeakBandwidthGBs(ad.Name)}
@@ -834,14 +834,16 @@ func (s *Supervisor) startMind(ctx context.Context, a MindAsk) (Mind, error) {
 	args, _ := BuildArgs(ans.Path, shape.Shape, "127.0.0.1", port, a.Name, known, official)
 	// Look up any empirically tuned winner for this exact (topology, backend, model) tuple.
 	var tuned TuneEntry
+	var tunedKey TuneKey
 	var hasTuned bool
 	if len(activeGPUs) > 0 {
 		topo := probe.AnalyzeTopology(activeGPUs)
-		if e, ok := LoadTuneStore(s.dir).Lookup(TuneKey{
+		tunedKey = TuneKey{
 			TopoFingerprint: topo.Fingerprint,
 			BackendTag:      s.backendNow(),
 			ModelKey:        filepath.Base(ans.Path),
-		}); ok {
+		}
+		if e, ok := LoadTuneStore(s.dir).Lookup(tunedKey); ok {
 			tuned, hasTuned = e, true
 		}
 	}
@@ -851,6 +853,13 @@ func (s *Supervisor) startMind(ctx context.Context, a MindAsk) (Mind, error) {
 			ub = tuned.UBatch
 		}
 		args = withUBatch(args, ub, known)
+	}
+	if hasTuned && tuned.LayeredPrefill != nil && known != nil {
+		if *tuned.LayeredPrefill && known["--layered-prefill"] {
+			args = mergeMindArgs(args, []string{"--layered-prefill"}, help)
+		} else if !*tuned.LayeredPrefill && known["--no-layered-prefill"] {
+			args = mergeMindArgs(args, []string{"--no-layered-prefill"}, help)
+		}
 	}
 	splitChoice := a.SplitMode
 	if splitChoice == "" && hasTuned && tuned.SplitMode != "" {
@@ -891,8 +900,13 @@ func (s *Supervisor) startMind(ctx context.Context, a MindAsk) (Mind, error) {
 	if known["--fit"] { // the engine has fitted the shape itself: llama-server's own fitting is skipped
 		args = append(args, "--fit", "off")
 	}
+	if herr == nil {
+		if al := AntiLagArgs(known, hw, shape.Shape); len(al) > 0 {
+			args = mergeMindArgs(args, al, help)
+		}
+	}
 	if a.Threads > 0 {
-		args = append(args, "-t", fmt.Sprint(a.Threads))
+		args = mergeMindArgs(args, []string{"-t", fmt.Sprint(a.Threads)}, help)
 	}
 	args = mergeMindArgs(args, a.Args, help)
 	// Add --moe-cache-mib for partial-offload MoE runs unless already explicitly set in Args.
@@ -948,10 +962,18 @@ func (s *Supervisor) startMind(ctx context.Context, a MindAsk) (Mind, error) {
 	env := append([]string{}, s.cfg.ExtraEnv...)
 	if !metal {
 		env = append(env, "CUDA_DEVICE_ORDER=PCI_BUS_ID", "CUDA_VISIBLE_DEVICES="+strings.Join(uuids, ","))
-		if hasPrimaryGPU {
-			if acc := GPUAccel(primaryGPU, plan.AccelOf(s.backendNow()), env); len(acc.Env) > 0 {
+		if len(activeGPUs) > 0 {
+			if acc := GPUAccelForGPUs(activeGPUs, plan.AccelOf(s.backendNow()), env); len(acc.Env) > 0 {
 				env = append(env, acc.Env...)
 				s.logf("mind %s: accel: %s", a.Name, acc.Note)
+			}
+		}
+	}
+	if hasTuned && len(tuned.Env) > 0 {
+		for _, kv := range tuned.Env {
+			k, v, ok := strings.Cut(kv, "=")
+			if ok && !hasEnvKey(s.cfg.ExtraEnv, k) {
+				env = withEnvOverride(env, k, v)
 			}
 		}
 	}
@@ -1062,6 +1084,10 @@ func (s *Supervisor) startMind(ctx context.Context, a MindAsk) (Mind, error) {
 		wasReady := mr.Phase == "ready"
 		mr.oom = oom
 		s.minds.mu.Unlock()
+		if hasTuned && !wasReady {
+			_ = LoadTuneStore(s.dir).MarkLoadFailed(tunedKey)
+			s.logf("mind %s: tuned profile %q failed during startup; latched load_failed in tune.json", mr.Name, tuned.Winner)
+		}
 		settle("ended", "the server ended while loading: "+lastLine(proc.Tail()))
 		s.minds.mu.Lock()
 		still := s.minds.m[mr.Name] == mr

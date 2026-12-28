@@ -121,3 +121,44 @@ func TestGPUPolicyHelpers(t *testing.T) {
 		t.Errorf("sm_61 should not force f16 KV")
 	}
 }
+
+func TestGPUAccelNVLinkP2PAndSplitPolicy(t *testing.T) {
+	n0, n1 := 0, 1
+	nvlinkPair := []probe.GPU{
+		{Index: 0, Vendor: "nvidia", Name: "NVIDIA H100", ComputeCap: "9.0", VRAMTotalMiB: 81920, PeakBWGbps: 3350, PCIeGen: 5, PCIeWidth: 16, NUMANode: &n0, NVLinkPeers: []int{1}},
+		{Index: 1, Vendor: "nvidia", Name: "NVIDIA H100", ComputeCap: "9.0", VRAMTotalMiB: 81920, PeakBWGbps: 3350, PCIeGen: 5, PCIeWidth: 16, NUMANode: &n1, NVLinkPeers: []int{0}},
+	}
+	pcieCrossSocket := []probe.GPU{
+		{Index: 0, Vendor: "nvidia", Name: "NVIDIA H100", ComputeCap: "9.0", VRAMTotalMiB: 81920, PeakBWGbps: 3350, PCIeGen: 5, PCIeWidth: 16, NUMANode: &n0},
+		{Index: 1, Vendor: "nvidia", Name: "NVIDIA H100", ComputeCap: "9.0", VRAMTotalMiB: 81920, PeakBWGbps: 3350, PCIeGen: 5, PCIeWidth: 16, NUMANode: &n1},
+	}
+
+	pNVL := GPUAccelForGPUs(nvlinkPair, "cuda", nil)
+	if !slices.Contains(pNVL.Env, "GGML_CUDA_P2P=1") {
+		t.Fatalf("bidirectional NVLink pair must enable GGML_CUDA_P2P=1, got %v", pNVL.Env)
+	}
+	if PreferLayerSplitFor(nvlinkPair, true) {
+		t.Fatalf("NVLink pair should keep tensor split for MoE")
+	}
+
+	// Explicit GGML_CUDA_P2P=0 override must win even on NVLink.
+	pOverride := GPUAccelForGPUs(nvlinkPair, "cuda", []string{"GGML_CUDA_P2P=0"})
+	if slices.Contains(pOverride.Env, "GGML_CUDA_P2P=1") {
+		t.Fatalf("explicit GGML_CUDA_P2P=0 override violated: %v", pOverride.Env)
+	}
+
+	// Cross-socket PCIe without NVLink must never emit GGML_CUDA_P2P=1 and prefers layer split for MoE.
+	pPCIe := GPUAccelForGPUs(pcieCrossSocket, "cuda", nil)
+	if slices.Contains(pPCIe.Env, "GGML_CUDA_P2P=1") {
+		t.Fatalf("PCIe pair must never enable GGML_CUDA_P2P=1: %v", pPCIe.Env)
+	}
+	if !PreferLayerSplitFor(pcieCrossSocket, true) {
+		t.Fatalf("cross-socket PCIe high-ratio pair should prefer layer split for MoE")
+	}
+
+	// AuditHardware surfaces NVLink P2P env and tensor split.
+	audit := AuditHardware(probe.Hardware{OS: "linux", Arch: "amd64", GPUs: nvlinkPair})
+	if !audit.Topology.AllNVLink || audit.MoESplitMode != "tensor" || !slices.Contains(audit.AccelEnv, "GGML_CUDA_P2P=1") {
+		t.Fatalf("unexpected NVLink audit: %+v", audit)
+	}
+}

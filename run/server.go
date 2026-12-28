@@ -27,6 +27,7 @@ type loadCtx struct {
 	key  string
 	fp   fit.Footprint // the seed with the book's overlay
 	seed fit.Footprint // the header's seed alone, which Calibrate holds every reading to
+	hw   probe.Hardware
 	gpu  probe.GPU
 	hasG bool
 	sum  gpusense.GPUSummary // the reading the room came from: the adapter llama-server is held to
@@ -111,7 +112,7 @@ func (s *Supervisor) loadContext(ctx context.Context) (loadCtx, fit.Room, fit.Wa
 		s.logf("ctx cap %d stands; lifted by a room above %d MiB or a build other than %s", was.CapCtxTotal, lift.RoomMiB+lift.MissMiB, lift.Build)
 		s.save()
 	}
-	lc := loadCtx{in: in, key: key, fp: fp, seed: seed, gpu: g, hasG: hasG, sum: sn.sum}
+	lc := loadCtx{in: in, key: key, fp: fp, seed: seed, hw: hw, gpu: g, hasG: hasG, sum: sn.sum}
 	return lc, room, s.wantsFor(key), nil
 }
 
@@ -252,9 +253,22 @@ type launchResult struct {
 func (s *Supervisor) runShape(ctx context.Context, lc loadCtx, shape fit.Shape) error {
 	bare := false // the one retry without the clients' extra_args was made
 	badWhy := ""  // a start with the projector failed for a reason that is not memory: the text-only retry follows
+	wddmRetried := false
 	for attempt := 0; attempt < 8; attempt++ {
 		res := s.launch(ctx, lc, shape)
 		if res.ok {
+			if !wddmRetried && s.wddmSlowStartTriggered(ctx, lc, shape) {
+				wddmRetried = true
+				s.stopServerLocked()
+				if hw, err := s.cfg.Probe(ctx); err == nil {
+					room := s.room(ctx, hw, nil)
+					if next, err := fit.StepDown(lc.fp, shape, room, s.wantsFor(lc.key)); err == nil {
+						shape = next
+					}
+				}
+				attempt--
+				continue
+			}
 			if badWhy != "" {
 				// text came up without the projector: it is the projector that does not load
 				s.projectorFailedToLoad(lc.in, badWhy)
@@ -355,6 +369,9 @@ func (s *Supervisor) launchOnce(ctx context.Context, lc loadCtx, shape fit.Shape
 		if mc := moeCacheArgs(0, shape.NCpuMoe, "none", headroomMiB, known); len(mc) > 0 {
 			args = withBefore(args, "--host", mc)
 		}
+	}
+	if al := AntiLagArgs(known, lc.hw, shape); len(al) > 0 {
+		args = withBefore(args, "--host", al)
 	}
 	args = withBefore(args, "--host", s.slotSaveArgs(known))
 	// the clients' launch options (run/clients.go), checked against this build's --help
@@ -594,6 +611,25 @@ func (s *Supervisor) healthy(base string) bool {
 	io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
 	return resp.StatusCode == 200
+}
+
+// wddmSlowStartTriggered runs the Windows CUDA WDDM shared-VRAM paging probe against the freshly
+// launched server when a historical speed baseline exists in the calibration book.
+func (s *Supervisor) wddmSlowStartTriggered(ctx context.Context, lc loadCtx, shape fit.Shape) bool {
+	s.mu.Lock()
+	baseline := s.st.Book.PerfOf(lc.key)
+	baseURL := s.llamaURL
+	s.mu.Unlock()
+	if baseURL == "" || !shouldCheckWDDMSlowStart(lc.hw.OS, plan.AccelOf(lc.in.backend), shape, baseline) {
+		return false
+	}
+	res := ProbeWDDMSlowStart(ctx, s.cfg.HTTP, baseURL, baseline)
+	if !res.Confirmed {
+		return false
+	}
+	s.logf("WDDM slow-start detected (prefill %.1f vs %.1f tok/s, decode %.1f vs %.1f tok/s over %d trials): reloading one step smaller to avoid shared-VRAM paging",
+		res.PrefillTokS, baseline.PrefillTokPerS, res.DecodeTokS, baseline.DecodeTokPerS, res.Trials)
+	return true
 }
 
 // lowerCap records an out-of-memory of failed in the book (Book.LowerCap) and saves it; where the

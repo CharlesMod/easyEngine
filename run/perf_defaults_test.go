@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/CharlesMod/easyEngine/core/fit"
+	"github.com/CharlesMod/easyEngine/probe"
 )
 
 func TestBuildArgsPerfDefaults(t *testing.T) {
@@ -214,5 +215,49 @@ func TestWithUBatchAndMoECacheArgs(t *testing.T) {
 	merged := strings.Join(mergeMindArgs([]string{"--split-mode", "layer", "--moe-cache-mib", "512"}, []string{"--split-mode", "tensor"}, nil), " ")
 	if strings.Contains(merged, "--moe-cache-mib") {
 		t.Fatalf("mergeMindArgs should strip --moe-cache-mib on tensor override: %q", merged)
+	}
+}
+
+func TestAntiLagAndRecommendedThreads(t *testing.T) {
+	known := map[string]bool{
+		"--poll": true, "--prio": true, "-t": true, "--threads": true, "-tb": true, "--threads-batch": true,
+	}
+
+	// Dual-CCD Ryzen 9 9950X: 16 physical cores, two 8-core L3 CCDs.
+	ryzen := probe.Hardware{Cores: 32, PhysicalCores: 16, L3Cores: 8}
+	// Full-GPU: capped at 8 threads, --poll 0 --prio 0.
+	gotFull := strings.Join(AntiLagArgs(known, ryzen, fit.Shape{Slots: 1, CtxPerSlot: 8192}), " ")
+	if gotFull != "--poll 0 --prio 0 -t 8 -tb 8" {
+		t.Fatalf("full-GPU dual-CCD anti-lag args = %q", gotFull)
+	}
+	// MoE partial CPU offload: decode -t pinned to one L3 CCD (8), batch -tb spans physical cores (16).
+	gotOffload := strings.Join(AntiLagArgs(known, ryzen, fit.Shape{Slots: 1, CtxPerSlot: 8192, NCpuMoe: 10}), " ")
+	if gotOffload != "--poll 0 --prio 0 -t 8 -tb 16" {
+		t.Fatalf("MoE offload dual-CCD anti-lag args = %q", gotOffload)
+	}
+
+	// Intel hybrid 16 physical cores (8P+8E): capped at 8 for both -t and -tb to avoid E-core barrier stalls.
+	hybrid := probe.Hardware{Cores: 24, PhysicalCores: 16, HybridCPU: true}
+	gotHyb := strings.Join(AntiLagArgs(known, hybrid, fit.Shape{Slots: 1, CtxPerSlot: 8192, NCpuMoe: 6}), " ")
+	if gotHyb != "--poll 0 --prio 0 -t 8 -tb 8" {
+		t.Fatalf("hybrid offload anti-lag args = %q", gotHyb)
+	}
+
+	// Explicit mind/client override replaces anti-lag defaults cleanly without duplicates.
+	overridden := strings.Join(mergeMindArgs(
+		append([]string{"-m", "x.gguf"}, AntiLagArgs(known, ryzen, fit.Shape{})...),
+		[]string{"--poll", "50", "--threads", "12"},
+		nil,
+	), " ")
+	if strings.Contains(overridden, "--poll 0") || !strings.Contains(overridden, "--poll 50") {
+		t.Fatalf("explicit --poll override failed: %q", overridden)
+	}
+	if strings.Contains(overridden, "-t 8") || !strings.Contains(overridden, "--threads 12") {
+		t.Fatalf("explicit --threads override failed: %q", overridden)
+	}
+
+	// Unknown help (known == nil) omits all anti-lag args safely.
+	if got := AntiLagArgs(nil, ryzen, fit.Shape{}); len(got) != 0 {
+		t.Fatalf("nil known must emit nothing: %v", got)
 	}
 }

@@ -61,7 +61,10 @@ func usage() {
   easy-engine token   [--new | --list | --revoke ID]
   easy-engine find    [--wait D] [--json]       engines that answer on this network (mDNS)
   easy-engine pair    [--approve CODE | --deny CODE]   pairing requests waiting at the running engine
-  easy-engine probe
+  easy-engine probe   [--explain]
+  easy-engine audit   [--json]                  detected CPU/GPU capabilities, NVLink/PCIe topology, and policy
+  easy-engine tune    [--path GGUF | --model ID] [--cards 0,1] [--slots N] [--ctx N] [--kv TYPE] [--list | --reset] [--json]
+                        A/B-B/A parity-gated calibration tournament saved into <data dir>/tune.json
   easy-engine plan    [--profile F]
   easy-engine gpu     [--profile F] [--host-pid N] [--json]
   easy-engine yield   [--hold D] [--pid N] [--reason TEXT] [--no-save] [--release | --status] [--url URL] [-- CMD...]
@@ -96,7 +99,7 @@ func realMain() int {
 		cmd, args = os.Args[1], os.Args[2:]
 	}
 	switch cmd {
-	case "app", "serve", "setup", "install", "import", "import-build", "token":
+	case "app", "serve", "setup", "install", "import", "import-build", "token", "tune":
 		// The engine deletes inside its data dir, so a dir it does not own is refused up front.
 		if err := dirs.Check(); err != nil {
 			fmt.Fprintln(os.Stderr, "easy-engine:", err)
@@ -115,6 +118,8 @@ func realMain() int {
 		code = cmdProbe(args)
 	case "audit":
 		code = cmdAudit(args)
+	case "tune":
+		code = cmdTune(args)
 	case "plan":
 		code = cmdPlan(args)
 	case "gpu":
@@ -221,11 +226,114 @@ func cmdAudit(args []string) int {
 	return printAudit(run.AuditHardware(hw), *asJSON)
 }
 
+func cmdTune(args []string) int {
+	fs := newFlags("tune")
+	model := fs.String("model", "", "installed model id to tune")
+	path := fs.String("path", "", "GGUF file path to tune")
+	cardsRaw := fs.String("cards", "", "comma-separated GPU indices (default: auto)")
+	slots := fs.Int("slots", 1, "parallel slots")
+	ctxSize := fs.Int("ctx", 8192, "context tokens per slot")
+	kv := fs.String("kv", "", "KV cache type (default: auto)")
+	maxTokens := fs.Int("max-tokens", 128, "tokens per synthetic probe")
+	minGain := fs.Float64("min-gain", 2.0, "minimum mean decode speedup percent required to adopt challenger")
+	list := fs.Bool("list", false, "list saved tune.json profiles")
+	reset := fs.Bool("reset", false, "clear all saved tune.json profiles")
+	asJSON := fs.Bool("json", false, "print full JSON report")
+	if fs.Parse(args) != nil {
+		return 2
+	}
+	st := run.LoadTuneStore(dirs.Data())
+	if *reset {
+		if err := st.Reset(); err != nil {
+			fmt.Fprintln(os.Stderr, "tune:", err)
+			return 1
+		}
+		fmt.Println("Cleared tune.json.")
+		return 0
+	}
+	if *list {
+		entries := st.All()
+		if *asJSON {
+			return printJSON(entries)
+		}
+		if len(entries) == 0 {
+			fmt.Println("No tuned profiles saved.")
+			return 0
+		}
+		for _, e := range entries {
+			status := "active"
+			if e.LoadFailed {
+				status = "load_failed"
+			}
+			fmt.Printf("%s  winner=%s (%s)  decode=%.1f tok/s (base %.1f, %+.1f%%)  prefill=%.1f tok/s  ub=%d split=%s\n",
+				e.Key.String(), e.Winner, status, e.DecodeTokS, e.BaselineTokS, e.SpeedupPct, e.PrefillTokS, e.UBatch, e.SplitMode)
+		}
+		return 0
+	}
+	var cards []int
+	for _, s := range splitList(*cardsRaw) {
+		n, err := strconv.Atoi(s)
+		if err != nil || n < 0 {
+			fmt.Fprintf(os.Stderr, "tune: invalid card index %q\n", s)
+			return 2
+		}
+		cards = append(cards, n)
+	}
+	s, err := supervisor("", true)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	defer s.Shutdown()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	logf := func(format string, a ...any) {
+		if !*asJSON {
+			fmt.Fprintf(os.Stderr, format+"\n", a...)
+		}
+	}
+	rep, err := s.Tune(ctx, run.TuneRequest{
+		Model:      *model,
+		Path:       *path,
+		Cards:      cards,
+		Slots:      *slots,
+		CtxPerSlot: *ctxSize,
+		KVType:     *kv,
+		MaxTokens:  *maxTokens,
+		MinGainPct: *minGain,
+		Logf:       logf,
+	})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "tune:", err)
+		return 1
+	}
+	if *asJSON {
+		return printJSON(rep)
+	}
+	fmt.Printf("tune key: %s\n", rep.Key.String())
+	fmt.Printf("winner:   %s (%s)\n", rep.Winner, rep.Reason)
+	fmt.Printf("result:   decode=%.1f tok/s (baseline %.1f tok/s, %+.2f%%) prefill=%.1f tok/s digest=%s\n",
+		rep.Entry.DecodeTokS, rep.Entry.BaselineTokS, rep.SpeedupPct, rep.Entry.PrefillTokS, rep.Entry.ProbeDigest)
+	for _, arm := range rep.Arms {
+		if arm.Error != "" {
+			fmt.Printf("  %-20s ERROR: %s\n", arm.Name, arm.Error)
+			continue
+		}
+		fmt.Printf("  %-20s parity=%-5v decode=%6.1f tok/s prefill=%7.1f tok/s\n",
+			arm.Name, arm.ParityOK, arm.DecodeTokS, arm.PrefillTokS)
+	}
+	return 0
+}
+
 func printAudit(a run.GPUPolicyAudit, asJSON bool) int {
 	if asJSON {
 		return printJSON(a)
 	}
-	fmt.Printf("topology: cards=%d cross_socket=%v fingerprint=%s", a.Topology.CardCount, a.Topology.CrossSocket, a.Topology.Fingerprint)
+	if a.CPUName != "" || a.LogicalCores > 0 {
+		fmt.Printf("cpu:      %s (logical=%d phys=%d l3_ccd=%d hybrid=%v) threads(full_gpu=%d, offload=%d) anti_lag=--poll 0 --prio 0\n",
+			a.CPUName, a.LogicalCores, a.PhysicalCores, a.L3Cores, a.HybridCPU, a.FullGPUThreads, a.OffloadThreads)
+	}
+	fmt.Printf("topology: cards=%d cross_socket=%v nvlink=%v fingerprint=%s", a.Topology.CardCount, a.Topology.CrossSocket, a.Topology.AllNVLink, a.Topology.Fingerprint)
 	if a.Topology.TotalPeakBWGbps > 0 {
 		fmt.Printf(" total_bw=%.1f GB/s", a.Topology.TotalPeakBWGbps)
 	}
@@ -242,9 +350,13 @@ func printAudit(a run.GPUPolicyAudit, asJSON bool) int {
 		if g.MemBusWidth > 0 && g.MaxMemClockMHz > 0 {
 			bwSrc = fmt.Sprintf("%db@%dMHz", g.MemBusWidth, g.MaxMemClockMHz)
 		}
-		fmt.Printf("  gpu[%d]: %s (%s, cc=%s, %d MiB) bw=%.1f GB/s (%s) pcie=Gen%dx%d(eff %.2f GB/s) numa=%s\n",
+		nvlinkInfo := ""
+		if len(g.NVLinkPeers) > 0 {
+			nvlinkInfo = fmt.Sprintf(" nvlink_peers=%v", g.NVLinkPeers)
+		}
+		fmt.Printf("  gpu[%d]: %s (%s, cc=%s, %d MiB) bw=%.1f GB/s (%s) pcie=Gen%dx%d(eff %.2f GB/s) numa=%s%s\n",
 			g.Index, g.Name, g.Vendor, g.ComputeCap, g.VRAMTotalMiB, g.PeakBWGbps, bwSrc,
-			probe.EffectivePCIeGen(g), probe.EffectivePCIeWidth(g), g.PCIeBWGbps, numa)
+			probe.EffectivePCIeGen(g), probe.EffectivePCIeWidth(g), g.PCIeBWGbps, numa, nvlinkInfo)
 		if g.Capabilities != nil {
 			c := g.Capabilities
 			fmt.Printf("          caps: fast_fp16=%v slow_fp16=%v dp4a=%v tensor_cores=%v cuda_graphs=%v pdl=%v\n",

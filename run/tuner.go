@@ -29,7 +29,9 @@ import (
 const (
 	tuneSeedPass1      = 42
 	tuneSeedPass2      = 73
-	tuneWarmupPrompt   = "What is one plus one? Give one digit."
+	// ~64 tokens so the untimed warmup exercises the full batch-prefill kernel path
+	// (avoiding a one-time cold cuBLAS/FA JIT spike on stock Pass 1 Probe 0).
+	tuneWarmupPrompt   = "Summarize in one short sentence what a deterministic unit test verifies when checking buffer alignment, memory limits, cache locality, floating-point accumulation order, thread scheduling, and exact token-digest reproducibility across repeated model runs on the same GPU."
 	defaultTuneMinGain = 2.0
 	defaultTuneTokens  = 128
 )

@@ -229,13 +229,18 @@ func cmdAudit(args []string) int {
 func cmdTune(args []string) int {
 	fs := newFlags("tune")
 	model := fs.String("model", "", "installed model id to tune")
-	path := fs.String("path", "", "GGUF file path to tune")
+	path := fs.String("path", "", "GGUF or .basalt model file path to tune")
+	backend := fs.String("backend", "", "backend preference: auto, llama, basalt, or tempest")
+	backendBin := fs.String("backend-bin", "", "optional path to basalt or tempest executable")
+	draftPath := fs.String("draft", "", "optional drafter GGUF file path for speculative challengers")
+	specType := fs.String("spec", "", "optional speculative decoding type (draft-dflash2, draft-dflash, draft-dspark, draft-eagle3, draft-mtp, ngram-mod)")
 	cardsRaw := fs.String("cards", "", "comma-separated GPU indices (default: auto)")
 	slots := fs.Int("slots", 1, "parallel slots")
 	ctxSize := fs.Int("ctx", 8192, "context tokens per slot")
 	kv := fs.String("kv", "", "KV cache type (default: auto)")
+	promptTokens := fs.Int("prompt-tokens", 0, "optional long-prompt probe depth in tokens (0 = fast default probes)")
 	maxTokens := fs.Int("max-tokens", 128, "tokens per synthetic probe")
-	minGain := fs.Float64("min-gain", 2.0, "minimum mean decode speedup percent required to adopt challenger")
+	minGain := fs.Float64("min-gain", 2.0, "minimum speedup percent required to adopt challenger")
 	list := fs.Bool("list", false, "list saved tune.json profiles")
 	reset := fs.Bool("reset", false, "clear all saved tune.json profiles")
 	asJSON := fs.Bool("json", false, "print full JSON report")
@@ -265,8 +270,33 @@ func cmdTune(args []string) int {
 			if e.LoadFailed {
 				status = "load_failed"
 			}
-			fmt.Printf("%s  winner=%s (%s)  decode=%.1f tok/s (base %.1f, %+.1f%%)  prefill=%.1f tok/s  ub=%d split=%s\n",
-				e.Key.String(), e.Winner, status, e.DecodeTokS, e.BaselineTokS, e.SpeedupPct, e.PrefillTokS, e.UBatch, e.SplitMode)
+			extra := ""
+			if e.Runner != "" {
+				extra += fmt.Sprintf("  runner=%s", e.Runner)
+			}
+			if e.Threads > 0 {
+				extra += fmt.Sprintf("  t=%d", e.Threads)
+			}
+			if e.MoECacheCPUShare != nil {
+				extra += fmt.Sprintf("  moe_share=%.2f", *e.MoECacheCPUShare)
+			}
+			if e.SpecType != "" {
+				extra += fmt.Sprintf("  spec=%s", e.SpecType)
+				if e.SpecDraftNMax > 0 {
+					extra += fmt.Sprintf("(n=%d)", e.SpecDraftNMax)
+				}
+			}
+			if e.AltKV != "" {
+				extra += fmt.Sprintf("  kv=%s", e.AltKV)
+			}
+			if e.AltDrafter != "" {
+				extra += fmt.Sprintf("  drafter=%s", e.AltDrafter)
+			}
+			if e.AltKVResident != "" {
+				extra += fmt.Sprintf("  kv_res=%s", e.AltKVResident)
+			}
+			fmt.Printf("%s  winner=%s (%s)  decode=%.1f tok/s (base %.1f, %+.1f%%)  prefill=%.1f tok/s  ub=%d split=%s%s\n",
+				e.Key.String(), e.Winner, status, e.DecodeTokS, e.BaselineTokS, e.SpeedupPct, e.PrefillTokS, e.UBatch, e.SplitMode, extra)
 		}
 		return 0
 	}
@@ -293,15 +323,20 @@ func cmdTune(args []string) int {
 		}
 	}
 	rep, err := s.Tune(ctx, run.TuneRequest{
-		Model:      *model,
-		Path:       *path,
-		Cards:      cards,
-		Slots:      *slots,
-		CtxPerSlot: *ctxSize,
-		KVType:     *kv,
-		MaxTokens:  *maxTokens,
-		MinGainPct: *minGain,
-		Logf:       logf,
+		Model:        *model,
+		Path:         *path,
+		Backend:      *backend,
+		BackendBin:   *backendBin,
+		DraftPath:    *draftPath,
+		SpecType:     *specType,
+		Cards:        cards,
+		Slots:        *slots,
+		CtxPerSlot:   *ctxSize,
+		KVType:       *kv,
+		PromptTokens: *promptTokens,
+		MaxTokens:    *maxTokens,
+		MinGainPct:   *minGain,
+		Logf:         logf,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "tune:", err)
@@ -365,6 +400,15 @@ func printAudit(a run.GPUPolicyAudit, asJSON bool) int {
 	}
 	fmt.Printf("policy: family=%s split(moe=%s, dense=%s) kv(non_mtp=%s) ubatch(512m=%d, 1.5g=%d, 4g=%d)\n",
 		a.Family, a.MoESplitMode, a.DenseSplitMode, a.NonMTPKV, a.UBatchTight, a.UBatchMedium, a.UBatchRoomy)
+	if a.LinkBudget != nil {
+		lb := a.LinkBudget
+		fmt.Printf("link:   vram=%.1f GB/s pcie=Gen%dx%d(%.2f GB/s) host_ram=%.1f GB/s cpu/pcie=%.2fx",
+			lb.VRAMPeakBWGbps, lb.PCIeGen, lb.PCIeWidth, lb.PCIeBWGbps, lb.HostRAMBWGbps, lb.CPUOverPCIe)
+		if a.MoECacheCPUShare != nil {
+			fmt.Printf(" init_moe_cpu_share=%.2f", *a.MoECacheCPUShare)
+		}
+		fmt.Println()
+	}
 	if len(a.AccelEnv) > 0 {
 		fmt.Printf("env:    %s\n", strings.Join(a.AccelEnv, " "))
 	} else {

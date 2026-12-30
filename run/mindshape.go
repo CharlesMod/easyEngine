@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -400,6 +401,9 @@ func (s *Supervisor) reformMind(name string, in ShapeAsk, why string, auto bool)
 		}
 	}
 	step("drain")
+	if kvt := s.KVTierSettings(); !strings.EqualFold(kvt.Mode, "off") && kvt.ParkOnPressure {
+		s.ParkMindIdleContexts(name, false)
+	}
 	out.Saved = s.saveMindSlots(m.Mind)
 	step("save")
 	s.minds.mu.Lock()

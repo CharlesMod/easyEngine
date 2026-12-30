@@ -279,6 +279,14 @@ func (c *Config) defaults() {
 }
 
 func defaultSeed(m catalog.Model, modelPath, kv string) (fit.Footprint, error) {
+	if IsBasaltPack(modelPath) {
+		if m.Footprint != nil {
+			return plan.FromMeasured(m.Footprint, kv)
+		}
+		if sz, err := basaltPackSize(modelPath); err == nil {
+			return fit.SeedFromBytes(sz, m.MoE, kv)
+		}
+	}
 	if info, err := plan.ReadInfo(modelPath); err == nil {
 		fp, err := plan.Seed(info, kv)
 		if err != nil {

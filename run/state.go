@@ -160,6 +160,8 @@ type settingsFile struct {
 	streamer            string // on | off: read by the proxy per request, so an edit applies at once
 	keepContext         string // on | off | always: "" is on
 	name, discovery     string // the engine's name and the mDNS announce (on | off): the app reads them at start and on each reload
+	backends            settings.Backends
+	kvTier              settings.KVTier
 	err                 string // settings.json cannot be used: the previous settings stand
 	note                string // a listen or yield edit that waits for a restart
 	visionOff           bool   // settings.json says vision off while serve --vision holds it on
@@ -170,6 +172,8 @@ func (f *settingsFile) begin(file settings.File, serr *settings.Error) {
 	f.streamer = file.Streamer
 	f.keepContext = file.KeepContext
 	f.name, f.discovery = file.Name, file.Discovery
+	f.backends = file.Backends
+	f.kvTier = file.KVTier
 	if serr != nil {
 		f.err = serr.Error() + "; using the defaults"
 	}
@@ -200,7 +204,22 @@ func (s *Supervisor) fileLocked() settings.File {
 		LingerS: s.st.LingerS, KVType: s.st.KVType, SamplerPolicy: s.st.SamplerPolicy,
 		Streamer: s.sf.streamer, KeepContext: s.sf.keepContext, Name: s.sf.name, Discovery: s.sf.discovery,
 		Listen: s.sf.listen, Yield: s.sf.yield, Vision: s.vis.setting,
+		Backends: s.sf.backends, KVTier: s.sf.kvTier,
 	}.Normalize()
+}
+
+// BackendsSettings returns the stored alternate-backend preferences and binary paths.
+func (s *Supervisor) BackendsSettings() settings.Backends {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.fileLocked().Backends
+}
+
+// KVTierSettings returns the stored automatic KV tiering policy.
+func (s *Supervisor) KVTierSettings() settings.KVTier {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.fileLocked().KVTier
 }
 
 // EngineName is the settings name for this engine ("" means the host name; docs/ENGINE.md "Pairing").
@@ -321,6 +340,8 @@ func (s *Supervisor) ReloadSettings() {
 	s.sf.listen, s.sf.yield, s.sf.streamer = f.Listen, f.Yield, f.Streamer
 	s.sf.keepContext = f.KeepContext
 	s.sf.name, s.sf.discovery = f.Name, f.Discovery
+	s.sf.backends = f.Backends
+	s.sf.kvTier = f.KVTier
 	var what []string
 	if f.Listen != s.sf.startListen {
 		what = append(what, "listen address")

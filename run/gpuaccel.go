@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/CharlesMod/easyEngine/core/fit"
+	"github.com/CharlesMod/easyEngine/plan"
 	"github.com/CharlesMod/easyEngine/probe"
 )
 
@@ -265,8 +266,10 @@ type GPUPolicyAudit struct {
 	HybridCPU       bool                  `json:"hybrid_cpu,omitempty"`
 	FullGPUThreads  int                   `json:"full_gpu_threads,omitempty"`
 	OffloadThreads  int                   `json:"offload_threads,omitempty"`
-	Topology        probe.TopologySummary `json:"topology"`
-	GPUs            []probe.GPU           `json:"gpus"`
+	Topology         probe.TopologySummary `json:"topology"`
+	LinkBudget       *probe.LinkBudget     `json:"link_budget,omitempty"`
+	MoECacheCPUShare *float64              `json:"moe_cache_cpu_share,omitempty"`
+	GPUs             []probe.GPU           `json:"gpus"`
 	AccelEnv        []string              `json:"accel_env,omitempty"`
 	Family          GPUFamily             `json:"family,omitempty"`
 	MoESplitMode    string                `json:"moe_split_mode"`
@@ -328,6 +331,13 @@ func AuditHardware(hw probe.Hardware) GPUPolicyAudit {
 	out.UBatchTight = RecommendedUBatchFor(primary, 8192, 512)
 	out.UBatchMedium = RecommendedUBatchFor(primary, 8192, 1536)
 	out.UBatchRoomy = RecommendedUBatchFor(primary, 8192, 4096)
+	lb := probe.EstimateLinkBudget(hw, primary)
+	if lb.HasPCIe || lb.HasHostCPU {
+		out.LinkBudget = &lb
+		if sh, ok := plan.RecommendedMoECacheCPUShare(hw, primary, 4096, 32, 256); ok {
+			out.MoECacheCPUShare = &sh
+		}
+	}
 	if len(gpus) > 1 {
 		out.DenseSplitMode = "tensor"
 		if PreferLayerSplitFor(gpus, true) {

@@ -99,7 +99,20 @@ fsync and rename:
     "steady_s": 60,
     "strict": false
   },
-  "vision": false
+  "vision": false,
+  "backends": {
+    "preference": "auto",
+    "basalt_bin": "",
+    "tempest_bin": ""
+  },
+  "kv_tier": {
+    "mode": "auto",
+    "slot_cache_max_mib": 4096,
+    "slot_cache_max_files": 32,
+    "park_on_pressure": true,
+    "resident": "",
+    "disk": ""
+  }
 }
 ```
 
@@ -2471,6 +2484,35 @@ says the shape (and slots busy, calls in the air, calls held) or re-forms it.
   attach, health) are the main listener's handler and answer for the engine, not the mind. The
   bind host follows `--host` (beyond loopback the token is asked unless `--open`). A port that is
   taken is logged and the alias left out; the main listener is never stopped for it.
+
+### 7q. Block-diffusion drafters, link-budget MoE cache tuning, alternate backends, and KV tiering
+
+Four opt-in / hardware-gated runtime capabilities extend `llama-server` serving and `easy-engine tune`:
+
+1. **First-class speculative drafters (`draft-dflash`, `draft-dflash2`, `draft-dspark`, `draft-eagle3`; `catalog/drafter.go`, `run/draft.go`, `run/mindfill.go`, `run/tuner.go`).**
+   - Catalog entries may carry an optional `drafter` object (`spec_type`, `file`, `url`, `sha256`, `size`, `n_max`, `kv_type_k`, `kv_type_v`, `gpu_layers`, `compatible_with`) without breaking existing `catalog.json` schemas or older versions.
+   - `MindAsk.Spec` and `MindAsk.Args` accept `draft-dflash`, `draft-dflash2`, `draft-dspark`, and `draft-eagle3` alongside `draft-mtp` and `ngram-*`, pairing `--spec-draft-model` (explicit or from the catalog entry), validating the flag against `llama-server --help`, and surfacing clear diagnostic notes when a drafter file is missing or unsupported.
+   - `draftSeed` reads the drafter's GGUF header metadata (block count, `dflash.block_size`, `dflash.target_layers`, sliding-window attention bounds, `conv_kernel_size`, `selector_rank`) to budget drafter weights, `-ngld` GPU/host split, SWA-capped KV cache (`-ctkd`/`-ctvd`), and verification/compute buffers scaled by `--spec-draft-n-max` alongside `mtpSeed`.
+   - `easy-engine tune` (with `--draft PATH`, `--spec TYPE`, `--backend auto|llama|basalt|tempest`, `--prompt-tokens N`) runs an order-reversed A/B-B/A tournament with **combined prefill + decode wall-time scoring** (so knobs that double prefill while lifting decode win cleanly without regressing decode or any single task), sweeping:
+     - `llama-server`: `-ub` (`512`/`1024`/`2048`), `-t` (physical vs half-physical cores on partial MoE offload), `--layered-prefill`, `--moe-cache-mib`, `--moe-cache-cpu-share` (`0.00`/`0.25`/`0.50`/`0.75` + link-budget), speculative challengers (`ngram-mod`, `draft-dflash2`/`draft-dflash`/`draft-dspark`/`draft-eagle3`, and `draft-mtp` + `--spec-draft-n-max` `{2,4,8,...}` while always keeping the no-spec `"stock"` baseline), and NVLink-gated P2P.
+     - `basalt` / `tempest`: `--kv` (`nvfp4`/`int8`/`fp8`/`fp16`, skipping model-rejected formats gracefully), `--drafter` (`dmtp`/`dflash2`/`mtp`), and model-compatible `--kv-resident` values (never passing `auto` on `qwen4exp`/`mistral5`).
+   - Winning knobs persist in `tune.json` keyed by `(topology, backend, model)`, calibrated prefill/decode rates sync into `state.json`'s calibration book, and every launch path (both main server `launchOnce`/`launchAltMain` and minds `StartMind`/`startAltMind`) auto-applies the winning profile with automatic `load_failed` latching on startup failure.
+
+2. **Probed PCIe/RAM link-budget auto-tuning for `--moe-cache-cpu-share` (`probe/probe.go`, `probe/capabilities.go`, `plan/moecache.go`, `run/tuner.go`).**
+   - `probe` collects GPU VRAM peak bandwidth (NVIDIA, AMD RDNA 2–4, Apple silicon), PCIe link generation/width (Linux sysfs + NVML), and estimated host RAM bandwidth (`EstimateLinkBudget`).
+   - Whenever partial MoE offloading (`--moe-cache-mib > 0`, `-ncmoe > 0`) is active and the pinned `llama-server --help` advertises `--moe-cache-cpu-share`, `plan.RecommendedMoECacheCPUShare` computes a link-budget-informed initial split from the host-RAM vs PCIe transfer ratio modulated by expert-cache fill fraction.
+   - `easy-engine tune` sweeps `--moe-cache-cpu-share` challengers across `{0.00, 0.25, 0.50, 0.75}` (plus any distinct link-budget recommendation) so 8–16 GB frames running 35B-class MoEs empirically calibrate the optimal split in `tune.json`.
+
+3. **Optional `basalt` / `tempest` alternate backend rung (`run/altbackend.go`, `settings.Backends`).**
+   - `llama-server` remains the universal default. `basalt` (NVIDIA Blackwell `sm_120+` only; excludes `sm_100` data-center parts) and `tempest` (AMD RDNA 2–4 `gfx103x`/`gfx110x`/`gfx115x`/`gfx120x`; excludes RDNA 1, Vega, and CDNA) are selectable via `settings.json` `backends.preference` (`auto` | `llama` | `basalt` | `tempest`) and `basalt_bin` / `tempest_bin` (or per-mind `MindAsk.Backend` / `BackendBin`).
+   - Strict capability and feature gating selects `basalt` or `tempest` **only** when: (a) every active GPU matches the target architecture, (b) the binary is installed/configured and the model is a `.basalt` pack, and (c) no `llama-server`-only feature is requested (`--lora`, `RequireSlotKV`, external `--mmproj`, or `--spec-type`). Otherwise `SelectBackend` falls back to `llama-server` with an explicit reason logged and reported on `Mind.BackendReason` / `BuildInfo.RunnerReason`.
+   - Launching `basalt` automatically prepends any installed `easyEngine` `backends/` directory containing CUDA 13 runtime libraries (`libcublasLt.so.13` / `cublasLt64_13.dll`) to `LD_LIBRARY_PATH` (Linux) / `PATH` (Windows), chooses safe `--kv` compression by pack architecture and VRAM tier (`--kv nvfp4` on ≤ 24 GiB Blackwell cards, `--kv int8` when `--kv-disk` is requested, `--kv fp8` for DeepSeek/ERNIE/Mistral packs), avoids passing `--kv-resident auto` unconditionally (preventing `qwen4exp` rejections), passes `--health-loading 503`, and checks `/health` `loaded != false` before marking ready.
+
+4. **Automatic KV tiering (`run/kvtier.go`, `run/mindpark.go`, `run/context.go`, `settings.KVTier`).**
+   - `settings.json` `kv_tier` (`mode`: `auto|on|off`, `slot_cache_max_mib` default 4096, `slot_cache_max_files` default 32, `park_on_pressure` default `true`, plus optional `basalt`/`tempest` `resident` and `disk` overrides) bounds the `--slot-save-path` disk spill tier for both minds and the main server.
+   - `EnforceSlotCacheDirBudget` and `mindPark.evictLocked` enforce both byte and file-count LRU caps using strict path confinement (`confineSlotPath` / `safeRemoveSlotFile`): only engine-owned regular slot `.bin` files inside the cache directory are touched; symlinks, traversal paths, and non-slot files are never modified.
+   - `X-Context-Key` sessions persist metadata in `park-index.json` (keyed by model + KV type so incompatible snapshots are purged automatically). When `park_on_pressure` is enabled, idle `X-Context-Key` slots are pre-parked to disk before VRAM-pressure shrinks (`shrink`, `reformMind`) and yields (`yieldNow`, `stopMind`), allowing sessions to restore transparently (`X-Easy-Context-State: ram_restored` / `park_swapped`) after restart.
+   - On `basalt` and `tempest`, `BuildAltBackendArgs` wires native `--conversation-cache-disk-mib` / `--conversation-cache-dir` / `--conversation-cache-eviction lru` when supported by `--help`, plus optional `--kv-resident` and `--kv-disk` only when explicitly configured and compatible with the pack and build.
 
 ## 8. Game profile
 

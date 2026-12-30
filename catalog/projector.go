@@ -146,6 +146,23 @@ func checkFiles(models []Model) error {
 		}
 		projs[p.File] = m
 	}
+	drafts := map[string]Model{}
+	for _, m := range models {
+		d := m.Drafter
+		if d == nil {
+			continue
+		}
+		if id, ok := files[d.File]; ok {
+			return fmt.Errorf("drafter file %q of model %q is model %q's file", d.File, m.ID, id)
+		}
+		if o, ok := projs[d.File]; ok {
+			return fmt.Errorf("drafter file %q of model %q is projector of model %q", d.File, m.ID, o.ID)
+		}
+		if o, ok := drafts[d.File]; ok && (o.Drafter.Type != d.Type || o.Drafter.SHA256 != d.SHA256 || o.Drafter.Size != d.Size || o.Drafter.URL != d.URL) {
+			return fmt.Errorf("drafter file %q of model %q is a different file for model %q", d.File, m.ID, o.ID)
+		}
+		drafts[d.File] = m
+	}
 	return nil
 }
 

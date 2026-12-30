@@ -181,7 +181,8 @@ func withBefore(args []string, flag string, extra []string) []string {
 }
 
 // contextsInit makes contexts/ (0700) and lets go of whatever a dead engine left: the files its
-// index names. A Sleep followed by an engine restart is not laid back.
+// index names and any leftover parked context snapshots. A Sleep followed by an engine restart
+// is not laid back. Non-slot files (such as notes.txt) and paths outside contexts/ are never touched.
 func (s *Supervisor) contextsInit() {
 	dir := s.contextsDir()
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -189,6 +190,14 @@ func (s *Supervisor) contextsInit() {
 		return
 	}
 	os.Chmod(dir, 0o700)
+	if ents, err := os.ReadDir(dir); err == nil {
+		for _, e := range ents {
+			if parkFileRe.MatchString(e.Name()) {
+				safeRemoveSlotFile(dir, e.Name())
+			}
+		}
+	}
+	_ = os.Remove(filepath.Join(dir, parkIndexFile))
 	b, err := os.ReadFile(filepath.Join(dir, contextIndexName))
 	if err != nil {
 		return
@@ -359,7 +368,7 @@ func (s *Supervisor) keepContexts(why string, yielding bool) {
 	s.mu.Lock()
 	base := s.llamaURL
 	s.mu.Unlock()
-	if srv == nil || base == "" || srv.proc.Exited() {
+	if srv == nil || base == "" || srv.proc.Exited() || (srv.runner != "" && srv.runner != RunnerLlama) {
 		return
 	}
 	if srv.oomShrink {
@@ -443,6 +452,23 @@ func (s *Supervisor) keepContexts(why string, yielding bool) {
 	s.kept.list = append(s.kept.list, got...)
 	s.kept.mu.Unlock()
 	s.writeIndex()
+	if enabled, maxBytes, maxFiles, _ := s.effectiveKVTierBudget(s.contextsDir()); enabled {
+		protect := map[string]bool{}
+		for _, c := range got {
+			protect[c.File] = true
+		}
+		srv.parkMu.Lock()
+		pk := srv.park
+		srv.parkMu.Unlock()
+		if pk != nil {
+			pk.mu.Lock()
+			for _, e := range pk.parked {
+				protect[e.file] = true
+			}
+			pk.mu.Unlock()
+		}
+		EnforceSlotCacheDirBudget(s.contextsDir(), maxBytes, maxFiles, protect, s.logf)
+	}
 }
 
 func (s *Supervisor) dropFileQuiet(name string) {
@@ -466,6 +492,9 @@ func (s *Supervisor) notSaved(slot, tokens int, bytes int64, why string) {
 // never fails the start.
 func (s *Supervisor) layBack(srv *server, base string) {
 	srv.laidBack = map[int]int{}
+	if srv.runner != "" && srv.runner != RunnerLlama {
+		return
+	}
 	l := s.kept.take()
 	if len(l) == 0 {
 		return

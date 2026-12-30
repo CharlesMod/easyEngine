@@ -19,6 +19,10 @@ func TestPeakBandwidthGBs(t *testing.T) {
 		{"NVIDIA GeForce GTX 1080", 320},
 		{"NVIDIA GeForce GTX 1650 Ti", 192},
 		{"Apple M3 Max", 400},
+		{"AMD Radeon RX 9070 XT", 640},
+		{"AMD Radeon RX 7900 XTX", 960},
+		{"AMD Radeon RX 6800 XT", 512},
+		{"AMD Radeon 8060S", 256},
 		{"Unknown GPU 9000", 0},
 		{"", 0},
 	}

@@ -20,6 +20,7 @@ import (
 	"github.com/CharlesMod/easyEngine/internal/legacy"
 	"github.com/CharlesMod/easyEngine/pair"
 	"github.com/CharlesMod/easyEngine/run"
+	"github.com/CharlesMod/easyEngine/settings"
 	"github.com/CharlesMod/easyEngine/web"
 )
 
@@ -506,6 +507,19 @@ type settingsPatch struct {
 	Streamer      *string `json:"streamer"`
 	KeepContext   *string `json:"keep_context"`
 	Vision        *bool   `json:"vision"`
+	Backends      *struct {
+		Preference *string `json:"preference"`
+		BasaltBin  *string `json:"basalt_bin"`
+		TempestBin *string `json:"tempest_bin"`
+	} `json:"backends"`
+	KVTier *struct {
+		Mode              *string `json:"mode"`
+		SlotCacheMaxMiB   *int    `json:"slot_cache_max_mib"`
+		SlotCacheMaxFiles *int    `json:"slot_cache_max_files"`
+		ParkOnPressure    *bool   `json:"park_on_pressure"`
+		Resident          *string `json:"resident"`
+		Disk              *string `json:"disk"`
+	} `json:"kv_tier"`
 }
 
 // apply lays the named fields over the current settings (whose api key is blank: SetSettings
@@ -549,6 +563,47 @@ func (p settingsPatch) apply(cur run.Settings) run.Settings {
 		if cur.KeepContext == "" {
 			cur.KeepContext = "-" // an explicit empty value is refused, not taken as "keep"
 		}
+	}
+	if b := p.Backends; b != nil {
+		be := settings.Defaults().Backends
+		if cur.Backends != nil {
+			be = *cur.Backends
+		}
+		if b.Preference != nil {
+			be.Preference = *b.Preference
+		}
+		if b.BasaltBin != nil {
+			be.BasaltBin = *b.BasaltBin
+		}
+		if b.TempestBin != nil {
+			be.TempestBin = *b.TempestBin
+		}
+		cur.Backends = &be
+	}
+	if k := p.KVTier; k != nil {
+		kvt := settings.Defaults().KVTier
+		if cur.KVTier != nil {
+			kvt = *cur.KVTier
+		}
+		if k.Mode != nil {
+			kvt.Mode = *k.Mode
+		}
+		if k.SlotCacheMaxMiB != nil {
+			kvt.SlotCacheMaxMiB = *k.SlotCacheMaxMiB
+		}
+		if k.SlotCacheMaxFiles != nil {
+			kvt.SlotCacheMaxFiles = *k.SlotCacheMaxFiles
+		}
+		if k.ParkOnPressure != nil {
+			kvt.ParkOnPressure = *k.ParkOnPressure
+		}
+		if k.Resident != nil {
+			kvt.Resident = *k.Resident
+		}
+		if k.Disk != nil {
+			kvt.Disk = *k.Disk
+		}
+		cur.KVTier = &kvt
 	}
 	return cur
 }

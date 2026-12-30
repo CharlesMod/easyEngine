@@ -183,6 +183,43 @@ func helpSupportsTensorSplit(h *Help) bool {
 	return false
 }
 
+// helpSupportsSpecType reports whether llama-server's --help advertises --spec-type and accepts
+// specType (such as "draft-dflash2", "draft-dflash", "draft-dspark", "draft-eagle3", "draft-mtp").
+// When h is nil (help unreadable), it returns true so callers do not needlessly block valid runs.
+func helpSupportsSpecType(h *Help, specType string) bool {
+	if h == nil {
+		return true
+	}
+	if !h.Has("--spec-type") {
+		return false
+	}
+	want := strings.ToLower(strings.TrimSpace(specType))
+	if want == "" {
+		return false
+	}
+	ph := strings.ToLower(strings.TrimSpace(h.Placeholder["--spec-type"]))
+	if ph == "" || !strings.Contains(ph, ",") {
+		// Generic placeholder (e.g. "TYPE") without enumerated choices: accept.
+		return true
+	}
+	ph = strings.Trim(ph, "{}[]<>()")
+	for _, part := range strings.Split(ph, ",") {
+		if strings.TrimSpace(part) == want {
+			return true
+		}
+	}
+	return false
+}
+
+// helpSupportsDraftModel reports whether llama-server's --help advertises --spec-draft-model
+// (or its legacy aliases -md / --model-draft).
+func helpSupportsDraftModel(h *Help) bool {
+	if h == nil {
+		return true
+	}
+	return h.Has("--spec-draft-model", "-md", "--model-draft")
+}
+
 // balancedCardShares reports whether multi-GPU card budgets are balanced enough for
 // --split-mode tensor (which shards tensors evenly across devices rather than by --tensor-split).
 func balancedCardShares(cards []fit.CardShare) bool {
@@ -391,6 +428,22 @@ func moeCacheArgs(wantMiB, nCpuMoe int, splitMode string, headroomMiB int, known
 	return []string{"--moe-cache-mib", strconv.Itoa(budget)}
 }
 
+// withMoECacheCPUShare sets or replaces --moe-cache-cpu-share in args when the server build
+// advertises the flag.
+func withMoECacheCPUShare(args []string, share float64, h *Help) []string {
+	if h != nil && !h.Has("--moe-cache-cpu-share") {
+		return args
+	}
+	if share < 0 {
+		share = 0
+	}
+	if share > 1 {
+		share = 1
+	}
+	val := strconv.FormatFloat(share, 'f', 2, 64)
+	return mergeMindArgs(args, []string{"--moe-cache-cpu-share", val}, h)
+}
+
 // sameFlagName reports whether a and b refer to the same llama-server flag (including short/long
 // aliases and positive/negative boolean pairs like --layered-prefill / --no-layered-prefill).
 func sameFlagName(a, b string, h *Help) bool {
@@ -434,6 +487,22 @@ func sameFlagName(a, b string, h *Help) bool {
 			return "--cache-type-k"
 		case "-ctv", "--cache-type-v":
 			return "--cache-type-v"
+		case "--spec-type":
+			return "--spec-type"
+		case "-md", "--model-draft", "--spec-draft-model":
+			return "--spec-draft-model"
+		case "--spec-draft-n-max", "--draft", "--draft-n", "--draft-max":
+			return "--spec-draft-n-max"
+		case "--spec-draft-n-min", "--draft-min", "--draft-n-min":
+			return "--spec-draft-n-min"
+		case "--spec-draft-n-ubatch":
+			return "--spec-draft-n-ubatch"
+		case "-ngld", "--gpu-layers-draft", "--n-gpu-layers-draft", "--spec-draft-ngl":
+			return "--spec-draft-ngl"
+		case "-ctkd", "--cache-type-k-draft", "--spec-draft-type-k":
+			return "--spec-draft-type-k"
+		case "-ctvd", "--cache-type-v-draft", "--spec-draft-type-v":
+			return "--spec-draft-type-v"
 		}
 		return n
 	}

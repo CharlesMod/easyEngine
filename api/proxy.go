@@ -52,6 +52,8 @@ func (a *API) proxy(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set(RequestIDHeader, id)
 	att := strings.TrimSpace(r.Header.Get(ClientHeader))
 	r.Header.Del(ClientHeader) // the engine's word, not the model server's
+	ctxKey := strings.TrimSpace(r.Header.Get(run.ContextKeyHeader))
+	r.Header.Del(run.ContextKeyHeader) // the engine's word, not the model server's
 	if len(att) > 64 {
 		att = "-" // no attachment has such an id: answered as unknown
 	}
@@ -284,6 +286,30 @@ func (a *API) proxy(w http.ResponseWriter, r *http.Request) {
 			if door.Own {
 				engineSlots = door.Slots        // its numbers in the reply are mapped back
 				r.Header.Del("Accept-Encoding") // a compressed reply could not be mapped
+			}
+			if ctxKey != "" && es >= 0 && r.Method == http.MethodPost && completionPath(r.URL.Path) {
+				scopedKey := ctxKey
+				if door.Tag.Who != "" {
+					scopedKey = door.Tag.Who + "|" + ctxKey
+				}
+				_, ctxState, releaseCtx := a.S.MainPrepareContext(r.Context(), scopedKey, es)
+				defer releaseCtx()
+				if ctxState != "" {
+					w.Header().Set(run.ContextStateHeader, ctxState)
+				}
+			}
+		} else if ctxKey != "" && r.Method == http.MethodPost && completionPath(r.URL.Path) {
+			asked := askedSlot(r)
+			chosenSlot, ctxState, releaseCtx := a.S.MainPrepareContext(r.Context(), ctxKey, asked)
+			defer releaseCtx()
+			if ctxState != "" {
+				w.Header().Set(run.ContextStateHeader, ctxState)
+			}
+			if chosenSlot >= 0 && asked < 0 {
+				if patched, err := injectIDSlot(r, chosenSlot); err == nil && patched {
+					es := chosenSlot
+					engineSlot = &es
+				}
 			}
 		}
 		modify := dropCORS

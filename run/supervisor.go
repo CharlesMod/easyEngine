@@ -24,6 +24,7 @@ import (
 	"github.com/CharlesMod/easyEngine/plan"
 	"github.com/CharlesMod/easyEngine/probe"
 	"github.com/CharlesMod/easyEngine/probe/gpusense"
+	"github.com/CharlesMod/easyEngine/settings"
 )
 
 // ErrBusy means an install job already runs.
@@ -169,6 +170,10 @@ type Settings struct {
 	// VisionForced is read-only (GET): serve --vision holds vision on for this run, so the stored
 	// Vision cannot turn it off. Absent when not forced.
 	VisionForced bool `json:"vision_forced,omitempty"`
+	// Backends holds optional alternate runtime preferences (basalt / tempest); nil keeps stored.
+	Backends *settings.Backends `json:"backends,omitempty"`
+	// KVTier holds automatic KV spill/eviction and native basalt/tempest KV tier policy; nil keeps stored.
+	KVTier *settings.KVTier `json:"kv_tier,omitempty"`
 }
 
 // VisionForcedMsg is the words of the refusal to turn vision off while serve --vision holds it on.
@@ -203,6 +208,7 @@ type server struct {
 	shape     fit.Shape
 	key       string
 	build     string // the build it runs (install.build): a failure is recorded under it (recordLC)
+	runner    RunnerKind
 	fp        fit.Footprint
 	seed      fit.Footprint // the header's seed, which every reading is held to (never fp)
 	startedAt time.Time
@@ -212,6 +218,8 @@ type server struct {
 	projMiB   int         // the vision projector's load (catalog load_mib) when it runs with one
 	oom       *oomWatch   // out-of-memory lines in its output, counted by request (run/recover.go)
 	drain     *drain      // a shrink waiting for the replies in flight
+	parkMu    sync.Mutex  // guards lazy creation of park
+	park      *mindPark   // named X-Context-Key KV parking state for main server (run/mindpark.go)
 	planned   atomic.Bool // stopped on purpose: its end is not a crash
 	// ctxKey is what a saved slot must have been saved under to be laid back into this server
 	// (run/context.go): model file, llama build, cache type.
@@ -292,9 +300,11 @@ type Supervisor struct {
 	upgCancel context.CancelFunc
 	// move is the install of the catalog's pin beside the build that runs (build.go); nil when
 	// none. moveCancel is set while its job runs. vmm is the patched server's CUDA buffer line.
-	move       *BuildNext
-	moveCancel context.CancelFunc
-	vmm        string
+	move         *BuildNext
+	moveCancel   context.CancelFunc
+	vmm          string
+	runner       RunnerKind
+	runnerReason string
 	buildMu    sync.Mutex // one build install at a time: the job's and the move's may name one build
 	// smoking is the pid of a smoke test the engine runs (install.go smokeOwned): the engine's
 	// own for the room watch. smokeFail is the staged build whose smoke test failed at a load,
@@ -1111,7 +1121,14 @@ func (s *Supervisor) Settings() Settings {
 		keepContext = "on"
 	}
 	vision := s.vis.setting
-	return Settings{Mode: s.st.Mode, External: e, LingerS: s.st.LingerS, KVType: s.st.KVType, SamplerPolicy: s.st.SamplerPolicy, Streamer: streamer, KeepContext: keepContext, Vision: &vision, VisionForced: s.cfg.Vision}
+	file := s.fileLocked()
+	be := file.Backends
+	kvt := file.KVTier
+	return Settings{
+		Mode: s.st.Mode, External: e, LingerS: s.st.LingerS, KVType: s.st.KVType,
+		SamplerPolicy: s.st.SamplerPolicy, Streamer: streamer, KeepContext: keepContext,
+		Vision: &vision, VisionForced: s.cfg.Vision, Backends: &be, KVTier: &kvt,
+	}
 }
 
 // LingerS is the stored linger setting.
@@ -1162,12 +1179,35 @@ func (s *Supervisor) setSettings(in Settings, persist bool) error {
 	if in.KeepContext != "" && in.KeepContext != "on" && in.KeepContext != "off" && in.KeepContext != "always" {
 		return fmt.Errorf("keep_context must be on, off or always")
 	}
+	if in.Backends != nil || in.KVTier != nil {
+		cand := settings.Defaults()
+		if in.Backends != nil {
+			cand.Backends = *in.Backends
+		}
+		if in.KVTier != nil {
+			cand.KVTier = *in.KVTier
+		}
+		cand = cand.Normalize()
+		if _, why := cand.Validate(); why != "" {
+			return errors.New(why)
+		}
+	}
 	s.mu.Lock()
 	if in.KeepContext != "" {
 		s.sf.keepContext = in.KeepContext
 	}
 	if in.Streamer != "" { // read by the proxy per request: applies to the next one
 		s.sf.streamer = in.Streamer
+	}
+	if in.Backends != nil {
+		f := settings.Defaults()
+		f.Backends = *in.Backends
+		s.sf.backends = f.Normalize().Backends
+	}
+	if in.KVTier != nil {
+		f := settings.Defaults()
+		f.KVTier = *in.KVTier
+		s.sf.kvTier = f.Normalize().KVTier
 	}
 	old := s.st.Mode
 	oldKV := s.st.KVType

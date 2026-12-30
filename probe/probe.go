@@ -23,8 +23,9 @@ type GPU struct {
 	VRAMUsedMiB   int    `json:"vram_used_mib"` // all processes, ours included
 	UnifiedMemory bool   `json:"unified_memory"`
 	Source        string `json:"source"`                // nvidia-smi | sysfs | sysctl | llama-list-devices | wmi
-	Driver        string  `json:"driver,omitempty"`       // NVIDIA driver version from nvidia-smi ("580.95.05"); empty when not read
-	ComputeCap     string           `json:"compute_cap,omitempty"`     // NVIDIA CUDA compute capability ("6.0", "6.1", "12.0"); empty when not read
+	Driver         string           `json:"driver,omitempty"`            // NVIDIA driver version from nvidia-smi ("580.95.05"); empty when not read
+	ComputeCap     string           `json:"compute_cap,omitempty"`       // NVIDIA CUDA compute capability ("6.0", "6.1", "12.0"); empty when not read
+	GFXArch        string           `json:"gfx_arch,omitempty"`          // AMD GFX target architecture ("gfx1030", "gfx1100", "gfx1201"); empty when not read
 	PeakBWGbps     float64          `json:"peak_bw_gbps,omitempty"`    // peak memory bandwidth (GB/s), live from bus*clock or nominal table; 0 unknown
 	MemBusWidth    int              `json:"mem_bus_width,omitempty"`   // hardware memory bus width in bits (e.g. 256, 384, 4096); 0 unknown
 	MaxMemClockMHz int              `json:"max_mem_clock_mhz,omitempty"` // max memory clock in MHz; 0 unknown
@@ -551,10 +552,172 @@ func probeSysfsGPUs(s Sources, startIdx int) []GPU {
 			name = strings.ToUpper(vendor[:1]) + vendor[1:] + " GPU " + dev
 			name = strings.TrimSpace(name)
 		}
-		gs = append(gs, GPU{Index: startIdx + len(gs), Vendor: vendor, Name: name,
-			VRAMTotalMiB: int(total / mib), VRAMUsedMiB: int(used / mib), Source: "sysfs", sysfsPath: d})
+		g := GPU{
+			Index: startIdx + len(gs), Vendor: vendor, Name: name,
+			VRAMTotalMiB: int(total / mib), VRAMUsedMiB: int(used / mib),
+			Source: "sysfs", sysfsPath: d,
+		}
+		if b, err := s.ReadFile(d + "/current_link_speed"); err == nil {
+			g.PCIeGen = parseSysfsPCIeGen(string(b))
+		}
+		if b, err := s.ReadFile(d + "/max_link_speed"); err == nil {
+			g.PCIeMaxGen = parseSysfsPCIeGen(string(b))
+		}
+		if b, err := s.ReadFile(d + "/current_link_width"); err == nil {
+			g.PCIeWidth = parseSysfsPositiveInt(string(b))
+		}
+		if b, err := s.ReadFile(d + "/max_link_width"); err == nil {
+			g.PCIeMaxWidth = parseSysfsPositiveInt(string(b))
+		}
+		if b, err := s.ReadFile(d + "/numa_node"); err == nil {
+			if n, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil {
+				v := n
+				g.NUMANode = &v
+			}
+		}
+		if b, err := s.ReadFile(d + "/uevent"); err == nil {
+			for _, line := range strings.Split(string(b), "\n") {
+				if v, ok := strings.CutPrefix(strings.TrimSpace(line), "PCI_SLOT_NAME="); ok {
+					g.PCIBusID = normPCIBusID(v)
+				}
+			}
+		}
+		if vendor == "amd" {
+			if arch := probeSysfsAMDGFXArch(s, d, g); arch != "" {
+				g.GFXArch = arch
+			}
+		}
+		gs = append(gs, g)
 	}
 	return gs
+}
+
+// parseSysfsPCIeGen parses Linux sysfs link speed strings such as "16.0 GT/s PCIe" into PCIe gen (1..6).
+func parseSysfsPCIeGen(raw string) int {
+	f := strings.Fields(strings.TrimSpace(raw))
+	if len(f) == 0 {
+		return 0
+	}
+	speed, err := strconv.ParseFloat(f[0], 64)
+	if err != nil || speed <= 0 {
+		return 0
+	}
+	switch {
+	case speed >= 60:
+		return 6
+	case speed >= 30:
+		return 5
+	case speed >= 15:
+		return 4
+	case speed >= 7.5:
+		return 3
+	case speed >= 4.5:
+		return 2
+	case speed >= 2.0:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func parseSysfsPositiveInt(raw string) int {
+	n, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
+}
+
+// parseKFDGfxTargetVersion converts Linux KFD's gfx_target_version integer (e.g. 110000 -> "gfx1100",
+// 100300 -> "gfx1030", 120001 -> "gfx1201") into its canonical gfx string.
+func parseKFDGfxTargetVersion(v int) string {
+	if v < 80000 {
+		return ""
+	}
+	maj := v / 10000
+	minor := (v / 100) % 100
+	step := v % 100
+	if minor >= 16 || step >= 16 {
+		return ""
+	}
+	return fmt.Sprintf("gfx%d%x%x", maj, minor, step)
+}
+
+func probeSysfsAMDGFXArch(s Sources, sysfsDir string, g GPU) string {
+	if b, err := s.ReadFile(sysfsDir + "/gfx_arch"); err == nil {
+		if arch := strings.ToLower(strings.TrimSpace(string(b))); strings.HasPrefix(arch, "gfx") {
+			return arch
+		}
+	}
+	nodes, _ := s.Glob("/sys/class/kfd/kfd/topology/nodes/*/properties")
+	sort.Strings(nodes)
+	var fallback string
+	wantDomain, wantLoc, hasBus := parsePCIBusLocation(g.PCIBusID)
+	for _, p := range nodes {
+		b, err := s.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		var gfxVer, domain, loc int
+		var hasDom, hasLoc bool
+		for _, line := range strings.Split(string(b), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) != 2 {
+				continue
+			}
+			n, err := strconv.Atoi(fields[1])
+			if err != nil {
+				continue
+			}
+			switch fields[0] {
+			case "gfx_target_version":
+				gfxVer = n
+			case "domain":
+				domain = n
+				hasDom = true
+			case "location_id":
+				loc = n
+				hasLoc = true
+			}
+		}
+		arch := parseKFDGfxTargetVersion(gfxVer)
+		if arch == "" {
+			continue
+		}
+		if hasBus && hasDom && hasLoc && domain == wantDomain && loc == wantLoc {
+			return arch
+		}
+		if fallback == "" {
+			fallback = arch
+		}
+	}
+	if !hasBus && fallback != "" {
+		return fallback
+	}
+	return AMDGFXArch(g)
+}
+
+// parsePCIBusLocation parses "dddd:bb:dd.f" into KFD's (domain, location_id = bus<<8 | dev<<3 | func).
+func parsePCIBusLocation(busID string) (domain, loc int, ok bool) {
+	if busID == "" {
+		return 0, 0, false
+	}
+	parts := strings.Split(busID, ":")
+	if len(parts) != 3 {
+		return 0, 0, false
+	}
+	df := strings.Split(parts[2], ".")
+	if len(df) != 2 {
+		return 0, 0, false
+	}
+	dom, e1 := strconv.ParseInt(parts[0], 16, 32)
+	bus, e2 := strconv.ParseInt(parts[1], 16, 32)
+	dev, e3 := strconv.ParseInt(df[0], 16, 32)
+	fn, e4 := strconv.ParseInt(df[1], 16, 32)
+	if e1 != nil || e2 != nil || e3 != nil || e4 != nil {
+		return 0, 0, false
+	}
+	return int(dom), int((bus << 8) | (dev << 3) | fn), true
 }
 
 func sysfsVendor(id string) string {

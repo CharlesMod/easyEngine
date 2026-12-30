@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -59,6 +60,31 @@ func (y Yield) Grace() time.Duration { return time.Duration(y.GraceS) * time.Sec
 // Steady is SteadyS as a duration.
 func (y Yield) Steady() time.Duration { return time.Duration(y.SteadyS) * time.Second }
 
+// Backends configures optional alternate inference runtimes (basalt for NVIDIA Blackwell sm_120+,
+// tempest for AMD RDNA 2-4) alongside llama-server as the universal default.
+type Backends struct {
+	Preference string `json:"preference"`  // auto | llama | basalt | tempest
+	BasaltBin  string `json:"basalt_bin"`  // optional path to basalt executable
+	TempestBin string `json:"tempest_bin"` // optional path to tempest executable
+}
+
+// KVTier configures automatic KV cache tiering: bounded disk spill & LRU eviction for parked
+// llama-server slot files, pressure/yield pre-parking, and native KV tier flags for basalt/tempest.
+type KVTier struct {
+	Mode              string `json:"mode"`                 // auto | on | off
+	SlotCacheMaxMiB   int    `json:"slot_cache_max_mib"`   // disk spill budget in MiB (0 disables disk spill)
+	SlotCacheMaxFiles int    `json:"slot_cache_max_files"` // max parked slot .bin files per cache dir (0 = unlimited)
+	ParkOnPressure    bool   `json:"park_on_pressure"`     // park idle X-Context-Key slots before VRAM shrink / yield
+	Resident          string `json:"resident"`             // optional basalt/tempest --kv-resident: "" (backend default) | auto | host | off | <cells>
+	Disk              string `json:"disk"`                 // optional basalt/tempest --kv-disk: "" (off) | auto | off | <dir>
+}
+
+// DefaultSlotCacheMaxMiB is the default bounded disk budget for parked KV slot files (4 GiB).
+const DefaultSlotCacheMaxMiB = 4096
+
+// DefaultSlotCacheMaxFiles is the default maximum number of parked KV slot files per directory.
+const DefaultSlotCacheMaxFiles = 32
+
 // File is the whole of settings.json.
 type File struct {
 	Mode          string   `json:"mode"` // local | external
@@ -80,6 +106,10 @@ type File struct {
 	Yield     Yield  `json:"yield"`
 	// Vision loads the served model's vision projector, when it has one (off by default).
 	Vision bool `json:"vision"`
+	// Backends configures optional alternate runtimes (basalt / tempest) alongside llama-server.
+	Backends Backends `json:"backends"`
+	// KVTier configures automatic KV spill/LRU eviction and native basalt/tempest KV tiering.
+	KVTier KVTier `json:"kv_tier"`
 }
 
 // KVTypes are the cache types llama-server takes.
@@ -94,6 +124,12 @@ var Streamers = []string{"on", "off"}
 // KeepContexts are the keep_context setting's values.
 var KeepContexts = []string{"on", "off", "always"}
 
+// BackendPreferences are the backends.preference values.
+var BackendPreferences = []string{"auto", "llama", "basalt", "tempest"}
+
+// KVTierModes are the kv_tier.mode values.
+var KVTierModes = []string{"auto", "on", "off"}
+
 // NameMax caps the name setting, in bytes.
 const NameMax = 63
 
@@ -101,8 +137,17 @@ const NameMax = 63
 func Defaults() File {
 	return File{
 		Mode: "local", LingerS: 0, KVType: "q4_0", SamplerPolicy: "enforce", Streamer: "on", KeepContext: "on", Discovery: "on",
-		Listen: Listen{Host: "127.0.0.1", Port: DefaultPort},
-		Yield:  Yield{Except: []string{}, Ignore: []string{}, FloorMiB: 128, GraceS: 15, SteadyS: 60},
+		Listen:   Listen{Host: "127.0.0.1", Port: DefaultPort},
+		Yield:    Yield{Except: []string{}, Ignore: []string{}, FloorMiB: 128, GraceS: 15, SteadyS: 60},
+		Backends: Backends{Preference: "auto"},
+		KVTier: KVTier{
+			Mode:              "auto",
+			SlotCacheMaxMiB:   DefaultSlotCacheMaxMiB,
+			SlotCacheMaxFiles: DefaultSlotCacheMaxFiles,
+			ParkOnPressure:    true,
+			Resident:          "",
+			Disk:              "",
+		},
 	}
 }
 
@@ -159,8 +204,43 @@ func (f File) Validate() (key, why string) {
 		return "grace_s", "grace_s must not be negative"
 	case f.Yield.SteadyS < 0:
 		return "steady_s", "steady_s must not be negative"
+	case f.Backends.Preference != "" && !in(BackendPreferences, f.Backends.Preference):
+		return "backends", "backends.preference must be auto, llama, basalt or tempest"
+	case f.KVTier.Mode != "" && !in(KVTierModes, f.KVTier.Mode):
+		return "kv_tier", "kv_tier.mode must be auto, on or off"
+	case f.KVTier.SlotCacheMaxMiB < 0:
+		return "slot_cache_max_mib", "slot_cache_max_mib must not be negative"
+	case f.KVTier.SlotCacheMaxFiles < 0:
+		return "slot_cache_max_files", "slot_cache_max_files must not be negative"
+	case f.KVTier.Resident != "" && !validKVResident(f.KVTier.Resident):
+		return "resident", "kv_tier.resident must be auto, host, off, or a positive cell count"
+	case f.KVTier.Disk != "" && !validKVDisk(f.KVTier.Disk):
+		return "disk", "kv_tier.disk must not contain path traversal segments"
 	}
 	return "", ""
+}
+
+func validKVResident(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "auto", "host", "off", "0":
+		return true
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	return err == nil && n > 0
+}
+
+func validKVDisk(v string) bool {
+	v = strings.TrimSpace(v)
+	switch strings.ToLower(v) {
+	case "", "auto", "off":
+		return true
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(v), "/") {
+		if seg == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 // Normalize makes lists non-nil so the file writes [] and not null.
@@ -180,6 +260,16 @@ func (f File) Normalize() File {
 	if f.Discovery == "" {
 		f.Discovery = "on" // never written empty, like streamer
 	}
+	if f.Backends.Preference == "" {
+		f.Backends.Preference = "auto"
+	}
+	f.Backends.BasaltBin = strings.TrimSpace(f.Backends.BasaltBin)
+	f.Backends.TempestBin = strings.TrimSpace(f.Backends.TempestBin)
+	if f.KVTier.Mode == "" {
+		f.KVTier.Mode = "auto"
+	}
+	f.KVTier.Resident = strings.TrimSpace(f.KVTier.Resident)
+	f.KVTier.Disk = strings.TrimSpace(f.KVTier.Disk)
 	return f
 }
 

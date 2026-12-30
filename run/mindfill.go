@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/CharlesMod/easyEngine/core/fit"
 	"github.com/CharlesMod/easyEngine/plan"
@@ -118,11 +119,19 @@ func (a *MindAsk) settle() {
 		a.MarginMiB = mindMarginMiB
 	}
 	a.mtp = false
+	a.draftTypes = nil
 	for _, t := range a.Spec {
-		a.mtp = a.mtp || t == "draft-mtp"
+		t = strings.TrimSpace(t)
+		if t == "draft-mtp" {
+			a.mtp = true
+		}
+		if strings.HasPrefix(strings.ToLower(t), "draft-") {
+			a.draftTypes = append(a.draftTypes, t)
+		}
 	}
-	a.mtp = a.mtp && a.Draft == ""
+	a.draftPath = strings.TrimSpace(a.Draft)
 	a.ub, a.nCpuMoe, a.moeCacheMiB, a.noMoeCache, a.draftK, a.draftV = 512, 0, 0, false, "f16", "f16"
+	a.draftNMax, a.draftNGL, a.draftUB = 0, -1, 0
 	if a.MoECacheMiB < 0 {
 		a.noMoeCache = true
 	} else if a.MoECacheMiB > 0 {
@@ -142,12 +151,27 @@ func (a *MindAsk) settle() {
 			if n, err := strconv.Atoi(a.Args[i+1]); err == nil && n > 0 {
 				a.moeCacheMiB = n
 			}
-		case "-ctkd", "--cache-type-k-draft":
+		case "-ctkd", "--cache-type-k-draft", "--spec-draft-type-k":
 			a.draftK = a.Args[i+1]
-		case "-ctvd", "--cache-type-v-draft":
+		case "-ctvd", "--cache-type-v-draft", "--spec-draft-type-v":
 			a.draftV = a.Args[i+1]
+		case "-md", "--model-draft", "--spec-draft-model":
+			if a.draftPath == "" {
+				a.draftPath = strings.TrimSpace(a.Args[i+1])
+			}
+		case "--spec-draft-n-max", "--draft-max", "--draft-n", "--draft":
+			if n, err := strconv.Atoi(a.Args[i+1]); err == nil && n > 0 {
+				a.draftNMax = n
+			}
+		case "--spec-draft-n-ubatch":
+			if n, err := strconv.Atoi(a.Args[i+1]); err == nil && n > 0 {
+				a.draftUB = n
+			}
+		case "-ngld", "--spec-draft-ngl", "--gpu-layers-draft", "--n-gpu-layers-draft":
+			a.draftNGL = parseDraftNGL(a.Args[i+1])
 		}
 	}
+	a.mtp = a.mtp && a.draftPath == ""
 }
 
 // moeOffloadSeed adjusts the footprint when a mind explicitly passes --n-cpu-moe N (and optional

@@ -334,25 +334,21 @@ func injectIDSlot(r *http.Request, slot int) (bool, error) {
 	if r == nil || r.Body == nil || slot < 0 {
 		return false, nil
 	}
-	raw, err := io.ReadAll(io.LimitReader(r.Body, maxSamplerBody))
-	r.Body.Close()
-	if err != nil {
-		return false, err
+	raw := bodyOf(r)
+	if len(raw) == 0 {
+		return false, nil
 	}
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
-		r.Body = io.NopCloser(bytes.NewReader(raw))
+		setBody(r, raw)
 		return false, nil
 	}
 	obj["id_slot"] = json.RawMessage(strconv.Itoa(slot))
 	out, err := json.Marshal(obj)
 	if err != nil {
-		r.Body = io.NopCloser(bytes.NewReader(raw))
+		setBody(r, raw)
 		return false, err
 	}
-	r.Body = io.NopCloser(bytes.NewReader(out))
-	r.ContentLength = int64(len(out))
-	r.Header.Set("Content-Length", strconv.Itoa(len(out)))
-	r.TransferEncoding = nil
+	setBody(r, out)
 	return true, nil
 }

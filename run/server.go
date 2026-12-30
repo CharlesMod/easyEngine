@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -362,21 +363,73 @@ func (s *Supervisor) launchOnce(ctx context.Context, lc loadCtx, shape fit.Shape
 		official = &p
 	}
 	known := knownFlags(lc.in.bin, s.cfg.ExtraEnv)
+	help := helpOf(lc.in.bin, s.cfg.ExtraEnv)
+	opts := s.clientOpts(help, shape, known)
+	var gateGPUs []probe.GPU
+	if lc.hasG {
+		gateGPUs = []probe.GPU{lc.gpu}
+	}
+	var flatOpts []string
+	for _, g := range opts.args {
+		flatOpts = append(flatOpts, g...)
+	}
+	choice := SelectBackend(BackendGateInput{
+		BackendsCfg:   s.BackendsSettings(),
+		DataDir:       s.dir,
+		GPUs:          gateGPUs,
+		ModelPath:     lc.in.modelPath,
+		Args:          flatOpts,
+		Projector:     strings.Join(s.visionArgs(), " "),
+		RequireSlotKV: s.KeepContext() == "always",
+	})
+	s.mu.Lock()
+	s.runner, s.runnerReason = choice.Kind, choice.Reason
+	s.mu.Unlock()
+	if choice.Kind != RunnerLlama {
+		s.logf("backend: %s (%s)", choice.Kind, choice.Reason)
+		return s.launchAltMain(ctx, lc, shape, port, alias, choice, opts)
+	}
 	args, dropped := BuildArgs(lc.in.modelPath, shape, "127.0.0.1", port, alias, known, official)
 	if lc.hasG && plan.AccelOf(lc.in.backend) == "cuda" {
 		headroomMiB := max(0, lc.sum.FreeForModelMiB-shape.VRAMMiB)
 		args = withUBatch(args, RecommendedUBatchFor(lc.gpu, shape.CtxPerSlot, headroomMiB), known)
-		if mc := moeCacheArgs(0, shape.NCpuMoe, "none", headroomMiB, known); len(mc) > 0 {
-			args = withBefore(args, "--host", mc)
+		if shape.MoeCacheMiB == 0 {
+			if mc := moeCacheArgs(0, shape.NCpuMoe, "none", headroomMiB, known); len(mc) > 0 {
+				args = withBefore(args, "--host", mc)
+			}
+		}
+	}
+	if lc.hasG && shape.NCpuMoe > 0 && known != nil && known["--moe-cache-cpu-share"] {
+		if cacheMiB := activeIntFlag(args, "--moe-cache-mib", "--moe-cache-mib"); cacheMiB > 0 {
+			if share, ok := plan.RecommendedMoECacheCPUShare(lc.hw, lc.gpu, cacheMiB, shape.NCpuMoe, lc.fp.ExpertMiBPerLayer); ok {
+				shape.MoeCacheCPUShare = share
+				args = withMoECacheCPUShare(args, share, help)
+			}
 		}
 	}
 	if al := AntiLagArgs(known, lc.hw, shape); len(al) > 0 {
 		args = withBefore(args, "--host", al)
 	}
+	// Apply empirically tuned llama-server profile from tune.json when present for this (GPU, backend, model).
+	var tunedKey TuneKey
+	var tuned TuneEntry
+	var hasTuned bool
+	if lc.hasG {
+		topo := probe.AnalyzeTopology([]probe.GPU{lc.gpu})
+		tunedKey = TuneKey{
+			TopoFingerprint: topo.Fingerprint,
+			BackendTag:      s.backendNow(),
+			ModelKey:        filepath.Base(lc.in.modelPath),
+		}
+		if e, ok := LoadTuneStore(s.dir).Lookup(tunedKey); ok {
+			tuned, hasTuned = e, true
+			headroomMiB := max(0, lc.sum.FreeForModelMiB-shape.VRAMMiB)
+			args = applyMainLlamaTune(args, &shape, tuned, help, headroomMiB, flatOpts)
+			s.logf("tune: applied tuned profile %q (decode=%.1f tok/s, prefill=%.1f tok/s)", tuned.Winner, tuned.DecodeTokS, tuned.PrefillTokS)
+		}
+	}
 	args = withBefore(args, "--host", s.slotSaveArgs(known))
 	// the clients' launch options (run/clients.go), checked against this build's --help
-	help := helpOf(lc.in.bin, s.cfg.ExtraEnv)
-	opts := s.clientOpts(help, shape, known)
 	args = withOptions(args, opts.args, help)
 	if opts.ramOff { // more than one owner of the slots: no RAM prompt cache shared among them
 		args = withBefore(args, "--host", []string{"--cache-ram", "0"})
@@ -395,6 +448,9 @@ func (s *Supervisor) launchOnce(ctx context.Context, lc loadCtx, shape fit.Shape
 			env = append(env, acc.Env...)
 			s.logf("accel: %s", acc.Note)
 		}
+	}
+	if hasTuned && len(tuned.Env) > 0 {
+		env = applyTuneEnv(env, tuned.Env, s.cfg.ExtraEnv)
 	}
 	s.mu.Lock()
 	s.device = &pin
@@ -506,6 +562,10 @@ func (s *Supervisor) launchOnce(ctx context.Context, lc loadCtx, shape fit.Shape
 				return launchResult{err: fmt.Errorf("model load timed out: llama-server said nothing for %s", s.cfg.LoadTimeout)}
 			}
 		case <-proc.Done():
+			if hasTuned {
+				_ = LoadTuneStore(s.dir).MarkLoadFailed(tunedKey)
+				s.logf("tune: tuned profile %q failed during startup; latched load_failed in tune.json", tuned.Winner)
+			}
 			tail := proc.Tail()
 			oom, mb := ParseOOM(tail)
 			// llama-server binds before it loads: "couldn't bind HTTP server socket"
@@ -572,6 +632,194 @@ func (s *Supervisor) launchOnce(ctx context.Context, lc loadCtx, shape fit.Shape
 var listensRe = regexp.MustCompile(`(?i)\blistening on https?://|server is listening`)
 
 func saysListening(l string) bool { return listensRe.MatchString(l) }
+
+// launchAltMain launches basalt or tempest as the main engine server when SelectBackend chooses it.
+func (s *Supervisor) launchAltMain(ctx context.Context, lc loadCtx, shape fit.Shape, port int, alias string, choice BackendChoice, opts launchSet) launchResult {
+	altHelp := altHelpOf(choice.Bin, s.dir, choice.Kind, s.cfg.ExtraEnv)
+	kvCacheDir := filepath.Join(s.dir, "kv-tier", "main")
+	_ = os.MkdirAll(kvCacheDir, 0o700)
+	args, kvNotes := BuildAltBackendArgs(
+		choice.Kind,
+		lc.in.modelPath,
+		"127.0.0.1",
+		port,
+		alias,
+		shape,
+		1,
+		lc.gpu.VRAMTotalMiB,
+		s.KVTierSettings(),
+		kvCacheDir,
+		nil,
+		altHelp,
+	)
+	var tunedKey TuneKey
+	var tuned TuneEntry
+	var hasTuned bool
+	if lc.hasG {
+		topo := probe.AnalyzeTopology([]probe.GPU{lc.gpu})
+		tunedKey = TuneKey{
+			TopoFingerprint: topo.Fingerprint,
+			BackendTag:      string(choice.Kind),
+			ModelKey:        filepath.Base(lc.in.modelPath),
+		}
+		if e, ok := LoadTuneStore(s.dir).Lookup(tunedKey); ok {
+			tuned, hasTuned = e, true
+			args = applyAltTuneEntry(args, choice.Kind, lc.in.modelPath, tuned, nil, altHelp)
+			s.logf("tune (%s): applied tuned profile %q (decode=%.1f tok/s, prefill=%.1f tok/s)", choice.Kind, tuned.Winner, tuned.DecodeTokS, tuned.PrefillTokS)
+		}
+	}
+	for _, n := range kvNotes {
+		s.logf("%s", n)
+	}
+	var cudaUUIDs []string
+	var amdIndices []int
+	if lc.hasG {
+		if strings.EqualFold(lc.gpu.Vendor, "amd") {
+			amdIndices = []int{lc.gpu.Index}
+		} else if ad, ok := adapterOf(lc.sum.Adapters, lc.gpu.Index); ok && ad.UUID != "" {
+			cudaUUIDs = []string{ad.UUID}
+		}
+	}
+	env := altBackendEnv(choice.Kind, s.dir, s.cfg.ExtraEnv, cudaUUIDs, amdIndices)
+	if hasTuned && len(tuned.Env) > 0 {
+		env = applyTuneEnv(env, tuned.Env, s.cfg.ExtraEnv)
+	}
+	s.logf("start (%s): %s %s", choice.Kind, choice.Bin, strings.Join(args, " "))
+	sink, err := s.llamaLog(false)
+	if err != nil {
+		return launchResult{err: err}
+	}
+
+	oomw := &oomWatch{s: s}
+	lines := make(chan struct{}, 1)
+	ask := make(chan struct{}, 1)
+	var listening atomic.Bool
+	silent := make(chan struct{})
+	// watchdog for silence: a load with no line from the server for LoadTimeout has hung
+	quiet := host.NewSilence(s.cfg.LoadTimeout, func() { close(silent) })
+	defer quiet.Stop()
+	var rqMu sync.Mutex
+	var rq *host.Silence
+	armQuiet := func() {
+		// watchdog for silence: ReadyQuiet after a log line triggers one /health check
+		rq = host.NewSilence(s.cfg.ReadyQuiet, func() {
+			rqMu.Lock()
+			rq = nil
+			rqMu.Unlock()
+			select {
+			case ask <- struct{}{}:
+			default:
+			}
+		})
+	}
+	defer func() {
+		rqMu.Lock()
+		if rq != nil {
+			rq.Stop()
+		}
+		rqMu.Unlock()
+	}()
+	sink.OnLine(func(l string) {
+		quiet.Heard()
+		s.Heard()
+		oomw.line(l)
+		if !listening.Load() && saysAltListening(l) {
+			listening.Store(true)
+		}
+		rqMu.Lock()
+		if rq == nil {
+			armQuiet()
+		} else {
+			rq.Heard()
+		}
+		rqMu.Unlock()
+		select {
+		case lines <- struct{}{}:
+		default:
+		}
+	})
+
+	s.setPhase("starting", fmt.Sprintf("Starting %s (%d x %d)", choice.Kind, shape.Slots, shape.CtxPerSlot))
+	proc, err := s.cfg.Group.Launch(lifecycle.Spec{
+		Name: string(choice.Kind),
+		Path: choice.Bin,
+		Args: args,
+		Dir:  filepath.Dir(choice.Bin),
+		Env:  env,
+		Log:  sink,
+	})
+	if err != nil {
+		sink.Close()
+		return launchResult{err: err}
+	}
+	s.launching.set(proc.Pid)
+	rqMu.Lock()
+	if rq == nil {
+		armQuiet()
+	}
+	rqMu.Unlock()
+	go func() {
+		<-proc.Done()
+		sink.Close()
+	}()
+
+	url := fmt.Sprintf("http://127.0.0.1:%d", port)
+	s.setPhase("loading", fmt.Sprintf("Loading model via %s (%d slots x %d ctx)", choice.Kind, shape.Slots, shape.CtxPerSlot))
+	for {
+		select {
+		case <-ctx.Done():
+			proc.Stop(s.cfg.StopGrace)
+			return launchResult{err: ctx.Err()}
+		case <-silent:
+			if !altBackendHealthy(s.cfg.HTTP, url, false) {
+				proc.Stop(s.cfg.StopGrace)
+				return launchResult{err: fmt.Errorf("model load timed out: %s said nothing for %s", choice.Kind, s.cfg.LoadTimeout)}
+			}
+		case <-proc.Done():
+			if hasTuned {
+				_ = LoadTuneStore(s.dir).MarkLoadFailed(tunedKey)
+				s.logf("tune: tuned profile %q failed during startup; latched load_failed in tune.json", tuned.Winner)
+			}
+			tail := proc.Tail()
+			oom, mb := ParseOOM(tail)
+			lost := !oom && (strings.Contains(tail, "port") && strings.Contains(tail, "in use") || strings.Contains(tail, "address already in use"))
+			return launchResult{oom: oom, failedMB: mb, exited: true, opts: opts, portLost: lost, err: fmt.Errorf("%s exited while loading: %s", choice.Kind, lastLine(tail))}
+		case <-ask:
+			if !altBackendHealthy(s.cfg.HTTP, url, false) {
+				continue
+			}
+		case <-s.loadAsk:
+			if !altBackendHealthy(s.cfg.HTTP, url, false) {
+				continue
+			}
+		case <-lines:
+			if !listening.Load() || !altBackendHealthy(s.cfg.HTTP, url, false) {
+				continue
+			}
+		}
+		oomw.take()
+		srv := &server{
+			proc: proc, port: port, shape: shape, key: lc.key, fp: lc.fp, seed: lc.seed,
+			startedAt: s.cfg.Now(), reserve0: lc.sum.Reserve.OthersMiB + lc.sum.Reserve.HostMiB,
+			oom: oomw, build: lc.in.build, runner: choice.Kind,
+		}
+		srv.nextGrow = s.cfg.Now()
+		s.srv = srv
+		s.ours.set(proc.Pid)
+		s.mu.Lock()
+		s.llamaURL = url
+		s.shape = &ShapeInfo{Slots: shape.Slots, CtxPerSlot: shape.CtxPerSlot, KVType: shape.KVType, VRAMMiB: shape.VRAMMiB, VRAMBasis: shape.VRAMBasis}
+		s.retryable = false
+		s.rec.waitingFor = ""
+		s.tokS = 0
+		s.refreshLocked()
+		s.mu.Unlock()
+		s.startMap(shape, opts)
+		s.mindUp(srv)
+		s.setPhase("ready", "Ready")
+		return launchResult{ok: true}
+	}
+}
 
 // recordLC is what a failure of srv is recorded under (lowerCap, setCeiling): srv's own book key,
 // footprint and build, when the load after it (lc) runs another build (promoteNext selected a
@@ -829,6 +1077,9 @@ func (s *Supervisor) growTo(ctx context.Context, srv *server, to fit.Shape) {
 func (s *Supervisor) shrink(ctx context.Context, srv *server, to fit.Shape) {
 	s.setPhase("resizing", fmt.Sprintf("Resizing to %d x %d", to.Slots, to.CtxPerSlot))
 	s.countRestart()
+	if kvt := s.KVTierSettings(); !strings.EqualFold(kvt.Mode, "off") && kvt.ParkOnPressure {
+		s.parkMainIdleContexts(srv, false)
+	}
 	s.keepContexts("a shrink", false)
 	s.stopServerLocked()
 	cctx, cancel := context.WithCancel(s.root)

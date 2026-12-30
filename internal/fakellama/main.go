@@ -86,11 +86,19 @@ var withValue = map[string]bool{
 	"--typical": true, "--repeat-last-n": true, "--presence-penalty": true, "--frequency-penalty": true,
 	"--dry-base": true, "--dry-allowed-length": true, "--dry-penalty-last-n": true,
 	"--slot-save-path": true,
-	"-ub":              true, "--ubatch-size": true, "--top-n-sigma": true, "--spec-type": true,
+	"-ub":              true, "--ubatch-size": true, "-b": true, "--batch-size": true,
+	"--top-n-sigma": true, "--spec-type": true,
+	"--spec-draft-model": true, "-md": true, "--model-draft": true,
+	"--spec-draft-n-max": true, "--spec-draft-n-min": true, "--spec-draft-n-ubatch": true,
+	"--spec-draft-ngl": true, "-ngld": true, "--gpu-layers-draft": true, "--n-gpu-layers-draft": true,
+	"--spec-draft-type-k": true, "-ctkd": true, "--cache-type-k-draft": true,
+	"--spec-draft-type-v": true, "-ctvd": true, "--cache-type-v-draft": true,
+	"--poll": true, "--prio": true, "-t": true, "--threads": true, "-tb": true, "--threads-batch": true,
+	"--fit": true, "--main-gpu": true, "--tensor-split": true,
 	"--cache-ram": true, "-cram": true,
 	"-mm": true, "--mmproj": true,
 }
-var bare = map[string]bool{"--jinja": true, "--no-webui": true, "--metrics": true, "--slots": true, "--no-kv-unified": true}
+var bare = map[string]bool{"--jinja": true, "--no-webui": true, "--metrics": true, "--slots": true, "--no-kv-unified": true, "--layered-prefill": true, "--no-layered-prefill": true}
 
 func helpText(hidden map[string]bool) string {
 	var b strings.Builder
@@ -139,11 +147,20 @@ func helpText(hidden map[string]bool) string {
 		"-cram, --cache-ram N           RAM prompt cache size in MiB (FAKELLAMA_CACHE_RAM: listed)",
 		"--top-nsigma, --top-n-sigma N  top-n-sigma sampling",
 		"--spec-type TYPE               speculative decoding type",
+		"--spec-draft-model, -md, --model-draft FNAME  draft model for speculative decoding (FAKELLAMA_SPEC_DRAFT: listed)",
+		"--spec-draft-n-max N           number of tokens to draft for speculative decoding (FAKELLAMA_SPEC_DRAFT: listed)",
+		"--spec-draft-ngl, -ngld N      draft GPU layers (FAKELLAMA_SPEC_DRAFT: listed)",
+		"--spec-draft-type-k, -ctkd TYPE  draft K cache type (FAKELLAMA_SPEC_DRAFT: listed)",
+		"--spec-draft-type-v, -ctvd TYPE  draft V cache type (FAKELLAMA_SPEC_DRAFT: listed)",
 		"-mm,   --mmproj FILE           path to a multimodal projector file (FAKELLAMA_HIDE=--mmproj: unknown)",
 	}
 	for _, l := range lines {
+		if strings.HasPrefix(l, "--spec-type ") && os.Getenv("FAKELLAMA_SPEC_DRAFT") != "" {
+			l = "--spec-type none,draft-simple,draft-eagle3,draft-mtp,draft-dflash,draft-dspark,draft-dflash2,ngram-mod  speculative decoding type"
+		}
 		skip := (strings.Contains(l, "--cache-ram") && os.Getenv("FAKELLAMA_CACHE_RAM") == "") ||
-			(strings.Contains(l, "--moe-cache-") && os.Getenv("FAKELLAMA_MOE_CACHE") == "")
+			(strings.Contains(l, "--moe-cache-") && os.Getenv("FAKELLAMA_MOE_CACHE") == "") ||
+			(strings.Contains(l, "--spec-draft-") && os.Getenv("FAKELLAMA_SPEC_DRAFT") == "")
 		for h := range hidden {
 			if strings.Contains(l, h+" ") || strings.HasSuffix(l, h) || strings.Contains(l, " "+h+",") {
 				skip = true

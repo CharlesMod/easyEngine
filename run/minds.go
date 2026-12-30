@@ -62,8 +62,9 @@ type MindAsk struct {
 	// not using tensor split: 0 auto-budgets from spare VRAM, > 0 sets an explicit MiB size,
 	// and < 0 disables automatic caching.
 	MoECacheMiB int `json:"moe_cache_mib,omitempty"`
-	// Draft is a drafter model file for draft-mtp or draft-simple (llama-server
-	// --spec-draft-model): a model whose MTP head is a file of its own (Gemma 4), or a small draft model.
+	// Draft is a drafter model file for draft-dflash2, draft-dflash, draft-dspark, draft-eagle3,
+	// draft-mtp, or draft-simple (llama-server --spec-draft-model). When omitted, a catalog
+	// model's paired drafter in models/ is used automatically if present.
 	Draft string `json:"draft,omitempty"`
 	// Projector is a vision projector file (llama-server --mmproj), so the mind reads pictures in
 	// its chat (image_url parts). Its card memory is not in the fit; the card must hold it beside.
@@ -84,6 +85,13 @@ type MindAsk struct {
 	// shares to sleep when the cards lack the room, and it is itself put to sleep so for another's
 	// turn. Off, the mind is never put to sleep for another, and is laid or refused as ever.
 	Turns bool `json:"turns,omitempty"`
+	// Backend optionally overrides settings.backends.preference for this mind:
+	// "" / "auto" | "llama" | "basalt" | "tempest".
+	Backend string `json:"backend,omitempty"`
+	// BackendBin optionally specifies the executable path for basalt or tempest.
+	BackendBin string `json:"backend_bin,omitempty"`
+	// RequireSlotKV forces llama-server native --slot-save-path parking (blocking basalt/tempest).
+	RequireSlotKV bool `json:"require_slot_kv,omitempty"`
 
 	// SlotsMax is set when "slots" is "auto" or {"floor", "max"}: once a single (or floor) slot
 	// reaches its max ctx, auto-fill turns up parallelism up to SlotsMax while VRAM remains.
@@ -126,7 +134,11 @@ type Mind struct {
 	// launch; X-Easy-Sampler on a call picks official, rp or structured); "" when none matches.
 	Sampler string   `json:"sampler,omitempty"`
 	Spec    []string `json:"spec,omitempty"` // the --spec-type it runs with
-	Notes   []string `json:"notes,omitempty"`
+	// Backend is the active inference runtime ("llama", "basalt", or "tempest"); BackendReason
+	// explains why that runtime was selected or why an alternate backend fell back to llama-server.
+	Backend       string   `json:"backend,omitempty"`
+	BackendReason string   `json:"backend_reason,omitempty"`
+	Notes         []string `json:"notes,omitempty"`
 	NUMA    int      `json:"numa_node,omitempty"`
 	// DefaultSampler is the profile a call naming none gets.
 	DefaultSampler string `json:"default_sampler,omitempty"`
@@ -498,13 +510,32 @@ func (s *Supervisor) saveMindSlots(m Mind) map[int]int {
 	if b, err := json.Marshal(toks); err == nil {
 		os.WriteFile(filepath.Join(dir, slotTokensFile), b, 0o644)
 	}
+	if enabled, maxBytes, maxFiles, _ := s.effectiveKVTierBudget(dir); enabled {
+		protect := map[string]bool{}
+		for i := 0; i < m.Shape.Slots; i++ {
+			protect[slotFile(m, i)] = true
+		}
+		if b, err := os.ReadFile(filepath.Join(dir, parkIndexFile)); err == nil {
+			var idx parkIndexDisk
+			if json.Unmarshal(b, &idx) == nil {
+				for _, e := range idx.Entries {
+					protect[e.File] = true
+				}
+			}
+		}
+		EnforceSlotCacheDirBudget(dir, maxBytes, maxFiles, protect, s.logf)
+	}
 	return out
 }
 
-// slotCallMind asks a mind's server to save or restore one slot (llama-server's own
+// slotCallMind asks a mind's server to save, restore, or erase one slot (llama-server's own
 // /slots/<id>?action=); it answers once the server has done it.
 func slotCallMind(url, action, file string, slot int) (int, error) {
-	body := strings.NewReader(fmt.Sprintf(`{"filename": %q}`, file))
+	payload := "{}"
+	if action != "erase" {
+		payload = fmt.Sprintf(`{"filename": %q}`, file)
+	}
+	body := strings.NewReader(payload)
 	// Clock: a timeout on one call (the server's own, on this machine); a large cache takes a while.
 	c := &http.Client{Timeout: 120 * time.Second}
 	r, err := c.Post(fmt.Sprintf("%s/slots/%d?action=%s", url, slot, action), "application/json", body)
@@ -603,7 +634,7 @@ func (s *Supervisor) Minds() []Mind {
 	s.minds.mu.Unlock()
 
 	for i := range out { // each slot busy or not, from the server, outside the lock
-		if out[i].Phase == "ready" {
+		if out[i].Phase == "ready" && (out[i].Backend == "" || out[i].Backend == string(RunnerLlama)) {
 			out[i].SlotsNow = slotsNow(fmt.Sprintf("http://127.0.0.1:%d", out[i].Port))
 		}
 	}
@@ -658,6 +689,11 @@ func (s *Supervisor) startMind(ctx context.Context, a MindAsk) (Mind, error) {
 	case "", "auto", "layer", "tensor":
 	default:
 		return Mind{}, &MindError{Status: 400, Code: "bad_request", Msg: "split_mode must be auto, layer, or tensor"}
+	}
+	switch strings.ToLower(strings.TrimSpace(a.Backend)) {
+	case "", "auto", "llama", "basalt", "tempest":
+	default:
+		return Mind{}, &MindError{Status: 400, Code: "bad_request", Msg: "backend must be auto, llama, basalt, or tempest"}
 	}
 	defer s.turnPoke() // a laying or its failing is an event the waiting turns look again on
 	t0, last := time.Now(), time.Now()
@@ -732,10 +768,6 @@ func (s *Supervisor) startMind(ctx context.Context, a MindAsk) (Mind, error) {
 	if ans.Path == "" {
 		return Mind{}, &MindError{Status: 409, Code: "not_installed", Msg: "the model is not on this machine: install it, or name its file (path)"}
 	}
-	bin := s.anyServer()
-	if bin == "" {
-		return Mind{}, &MindError{Status: 409, Code: "no_backend", Msg: "no llama.cpp build is installed"}
-	}
 	// the cards' ids and buses do not change while the engine runs: the picture of the last
 	// laying serves (a nvidia-smi and /proc reading costs seconds on a busy machine)
 	s.minds.mu.Lock()
@@ -750,11 +782,16 @@ func (s *Supervisor) startMind(ctx context.Context, a MindAsk) (Mind, error) {
 		s.minds.mu.Unlock()
 	}
 	var uuids []string
+	var amdIndices []int
 	metal := false // the mind is laid on Apple silicon's one GPU: no CUDA device list
 	for _, c := range a.Cards {
 		ad, ok := adapterOf(pic.Adapters, c)
 		if ok && ad.Unified && ad.UUID == "" {
 			metal = true // Apple silicon: one GPU, and Metal takes it without being told
+			continue
+		}
+		if ok && strings.EqualFold(ad.Vendor, "amd") && ad.UUID == "" {
+			amdIndices = append(amdIndices, ad.Index)
 			continue
 		}
 		if !ok || ad.UUID == "" {
@@ -768,22 +805,29 @@ func (s *Supervisor) startMind(ctx context.Context, a MindAsk) (Mind, error) {
 		return Mind{}, err
 	}
 	shape := *cf.Shape
-	help := helpOf(bin, s.cfg.ExtraEnv)
-	var known map[string]bool
-	if help != nil {
-		known = help.Flags
-	}
-	mark("flags")
 	// the catalogue model the file is, by its name: its official sampler at launch, its profiles per call
 	var notes []string
 	var samplerID string
 	var profiles map[string]catalog.SamplerProfile
 	var official *catalog.SamplerProfile
+	var catModel *catalog.Model
 	if cat, err := s.catalog(); err == nil {
-		if cm, ok := cat.ModelByName(filepath.Base(ans.Path)); ok && len(cm.Sampler) > 0 {
-			samplerID, profiles = cm.ID, cm.Sampler
-			if p, ok := cm.Sampler[catalog.ProfileOfficial]; ok {
-				official = &p
+		if a.Model != "" {
+			if cm, ok := cat.Model(a.Model); ok {
+				c := cm
+				catModel = &c
+			}
+		}
+		if cm, ok := cat.ModelByName(filepath.Base(ans.Path)); ok {
+			if catModel == nil {
+				c := cm
+				catModel = &c
+			}
+			if len(cm.Sampler) > 0 {
+				samplerID, profiles = cm.ID, cm.Sampler
+				if p, ok := cm.Sampler[catalog.ProfileOfficial]; ok {
+					official = &p
+				}
 			}
 		}
 	}
@@ -830,6 +874,36 @@ func (s *Supervisor) startMind(ctx context.Context, a MindAsk) (Mind, error) {
 			}
 		}
 	}
+
+	choice := SelectBackend(BackendGateInput{
+		Preference:    a.Backend,
+		BinOverride:   a.BackendBin,
+		BackendsCfg:   s.BackendsSettings(),
+		DataDir:       s.dir,
+		GPUs:          activeGPUs,
+		ModelPath:     ans.Path,
+		Args:          a.Args,
+		Spec:          a.Spec,
+		Projector:     a.Projector,
+		RequireSlotKV: a.RequireSlotKV,
+	})
+	s.logf("mind %s: backend=%s (%s)", a.Name, choice.Kind, choice.Reason)
+	if choice.Kind != RunnerLlama {
+		return s.startAltMind(ctx, a, ans, shape, choice, port, pic, uuids, amdIndices, activeGPUs, samplerID, profiles, notes, t0, load, mark)
+	}
+	if IsBasaltPack(ans.Path) || (a.Backend != "" && !strings.EqualFold(a.Backend, "auto") && !strings.EqualFold(a.Backend, "llama")) {
+		notes = append(notes, choice.Reason)
+	}
+	bin := s.anyServer()
+	if bin == "" {
+		return Mind{}, &MindError{Status: 409, Code: "no_backend", Msg: "no llama.cpp build is installed"}
+	}
+	help := helpOf(bin, s.cfg.ExtraEnv)
+	var known map[string]bool
+	if help != nil {
+		known = help.Flags
+	}
+	mark("flags")
 	headroomMiB := max(0, cf.FreeMiB-shape.VRAMMiB)
 	args, _ := BuildArgs(ans.Path, shape.Shape, "127.0.0.1", port, a.Name, known, official)
 	// Look up any empirically tuned winner for this exact (topology, backend, model) tuple.
@@ -853,6 +927,8 @@ func (s *Supervisor) startMind(ctx context.Context, a MindAsk) (Mind, error) {
 			ub = tuned.UBatch
 		}
 		args = withUBatch(args, ub, known)
+	} else if hasTuned && tuned.UBatch > 0 {
+		args = withUBatch(args, tuned.UBatch, known)
 	}
 	if hasTuned && tuned.LayeredPrefill != nil && known != nil {
 		if *tuned.LayeredPrefill && known["--layered-prefill"] {
@@ -866,14 +942,17 @@ func (s *Supervisor) startMind(ctx context.Context, a MindAsk) (Mind, error) {
 		splitChoice = tuned.SplitMode
 	}
 	args = append(args, mindCardArgsForGPUs(shape, help, splitChoice, activeGPUs, ans.moe)...)
-	var spec []string
-	for _, t := range a.Spec {
-		if t == "draft-mtp" && a.Draft == "" && !hasMTP(ans.Path) {
-			notes = append(notes, "draft-mtp left out: the file has no MTP head (no nextn_predict_layers) and no drafter file is named (draft)")
-			continue
+	specAsk := a
+	tunedDraftNMax := 0
+	if len(specAsk.Spec) == 0 && hasTuned && tuned.SpecType != "" {
+		specAsk.Spec = []string{tuned.SpecType}
+		if specAsk.Draft == "" && tuned.SpecDraftModel != "" {
+			specAsk.Draft = tuned.SpecDraftModel
 		}
-		spec = append(spec, t)
+		tunedDraftNMax = tuned.SpecDraftNMax
 	}
+	spec, resolvedDraft, defaultNMax, specNotes := s.resolveMindSpec(specAsk, ans.Path, help, catModel)
+	notes = append(notes, specNotes...)
 	if len(spec) > 0 {
 		args = append(args, "--spec-type", strings.Join(spec, ","))
 	}
@@ -883,19 +962,15 @@ func (s *Supervisor) startMind(ctx context.Context, a MindAsk) (Mind, error) {
 		}
 		args = append(args, "--mmproj", a.Projector)
 	}
-	// a drafter file is loaded only for a draft-* type: llama-server asserts on a drafter it was given without draft-mtp
-	drafts := false
-	for _, t := range spec {
-		drafts = drafts || strings.HasPrefix(t, "draft-")
+	if resolvedDraft != "" {
+		args = append(args, "--spec-draft-model", resolvedDraft)
 	}
-	if a.Draft != "" && !drafts {
-		notes = append(notes, "the drafter file is not loaded: no draft-* speculation is on")
+	wantNMax := tunedDraftNMax
+	if wantNMax <= 0 {
+		wantNMax = defaultNMax
 	}
-	if a.Draft != "" && drafts {
-		if _, err := os.Stat(a.Draft); err != nil {
-			return Mind{}, &MindError{Status: 409, Code: "draft_unknown", Msg: "the drafter file is not there: " + err.Error()}
-		}
-		args = append(args, "--spec-draft-model", a.Draft)
+	if wantNMax > 0 && len(spec) > 0 && (help == nil || help.Has("--spec-draft-n-max")) {
+		args = append(args, "--spec-draft-n-max", fmt.Sprint(wantNMax))
 	}
 	if known["--fit"] { // the engine has fitted the shape itself: llama-server's own fitting is skipped
 		args = append(args, "--fit", "off")
@@ -907,10 +982,18 @@ func (s *Supervisor) startMind(ctx context.Context, a MindAsk) (Mind, error) {
 	}
 	if a.Threads > 0 {
 		args = mergeMindArgs(args, []string{"-t", fmt.Sprint(a.Threads)}, help)
+	} else if hasTuned && tuned.Threads > 0 && (known == nil || has(known, "-t", "--threads")) {
+		args = mergeMindArgs(args, []string{"-t", fmt.Sprint(tuned.Threads)}, help)
 	}
 	args = mergeMindArgs(args, a.Args, help)
 	// Add --moe-cache-mib for partial-offload MoE runs unless already explicitly set in Args.
 	hasExplicitMoECache := false
+	hasExplicitMoEShare := false
+	for _, g := range group(a.Args) {
+		if sameFlagName(g[0], "--moe-cache-cpu-share", help) {
+			hasExplicitMoEShare = true
+		}
+	}
 	for _, g := range group(args) {
 		if sameFlagName(g[0], "--moe-cache-mib", help) {
 			hasExplicitMoECache = true
@@ -918,13 +1001,29 @@ func (s *Supervisor) startMind(ctx context.Context, a MindAsk) (Mind, error) {
 		}
 	}
 	effSplit := effectiveSplitMode(args, help)
+	effNCpuMoe := effectiveNCpuMoe(args, help)
 	if !hasExplicitMoECache {
 		wantMC := a.MoECacheMiB
 		if wantMC == 0 && hasTuned && tuned.MoECacheMiB != 0 {
 			wantMC = tuned.MoECacheMiB
 		}
-		if mc := moeCacheArgs(wantMC, effectiveNCpuMoe(args, help), effSplit, headroomMiB, known); len(mc) > 0 {
+		if mc := moeCacheArgs(wantMC, effNCpuMoe, effSplit, headroomMiB, known); len(mc) > 0 {
 			args = append(args, mc...)
+		}
+	}
+	// Apply tuned or probed PCIe/RAM link-budget --moe-cache-cpu-share when partial MoE caching is active.
+	if !hasExplicitMoEShare && effSplit != "tensor" && effNCpuMoe > 0 && known != nil && known["--moe-cache-cpu-share"] {
+		if cacheMiB := activeIntFlag(args, "--moe-cache-mib", "--moe-cache-mib"); cacheMiB > 0 {
+			switch {
+			case hasTuned && tuned.MoECacheCPUShare != nil:
+				shape.MoeCacheCPUShare = *tuned.MoECacheCPUShare
+				args = withMoECacheCPUShare(args, *tuned.MoECacheCPUShare, help)
+			case hasPrimaryGPU && herr == nil:
+				if share, ok := plan.RecommendedMoECacheCPUShare(hw, primaryGPU, cacheMiB, effNCpuMoe, ans.expertMiBPerLayer); ok {
+					shape.MoeCacheCPUShare = share
+					args = withMoECacheCPUShare(args, share, help)
+				}
+			}
 		}
 	}
 	var activePeakBW float64
@@ -994,7 +1093,7 @@ func (s *Supervisor) startMind(ctx context.Context, a MindAsk) (Mind, error) {
 	}
 	mr := &mindRun{ask: a, inAir: map[int]int{}, activeWeightsMiB: ans.activeWeightsMiB, activePeakBWGbps: activePeakBW, Mind: Mind{Name: a.Name, Model: ans.Model, Path: ans.Path, Cards: append([]int(nil), a.Cards...), Shape: shape, CtxPerSlot: shape.CtxPerSlot,
 		Phase: "starting", Port: port, Started: time.Now(), Log: logPath,
-		Sampler: samplerID, Spec: spec, Notes: notes, NUMA: max(numaNode, 0), DefaultSampler: a.DefaultSampler, profiles: profiles, projector: a.Projector != "", LastShape: note}, ready: make(chan struct{})}
+		Sampler: samplerID, Spec: spec, Backend: string(choice.Kind), BackendReason: choice.Reason, Notes: notes, NUMA: max(numaNode, 0), DefaultSampler: a.DefaultSampler, profiles: profiles, projector: a.Projector != "", LastShape: note}, ready: make(chan struct{})}
 	url := fmt.Sprintf("http://127.0.0.1:%d", port)
 	var once sync.Once
 	settle := func(phase, why string) {
@@ -1144,6 +1243,7 @@ func (s *Supervisor) startMind(ctx context.Context, a MindAsk) (Mind, error) {
 		}
 		if seed, _, _, err := s.footprintFor(a.Model, a.Path, ans.KVType); err == nil {
 			seed = s.mtpSeed(seed, ans.Path, a.FitAsk)
+			seed = s.draftSeed(seed, ans.Path, a.FitAsk)
 			s.minds.mu.Lock()
 			mr.seed = seed
 			s.minds.mu.Unlock()
@@ -1171,7 +1271,10 @@ func (s *Supervisor) stopMind(name string, skipSave bool) error {
 		return &MindError{Status: 404, Code: "mind_unknown", Msg: "no mind of that name"}
 	}
 	if m.proc != nil && !m.proc.Exited() {
-		if m.Phase == "ready" && !skipSave { // its prompt cache kept for the next time it is laid
+		if m.Phase == "ready" && !skipSave && (m.Backend == "" || m.Backend == string(RunnerLlama)) { // its prompt cache kept for the next time it is laid
+			if kvt := s.KVTierSettings(); !strings.EqualFold(kvt.Mode, "off") && kvt.ParkOnPressure && m.park != nil {
+				m.park.parkIdleSlots(false, s.logf, name)
+			}
 			s.saveMindSlots(m.Mind)
 		}
 		m.proc.Stop(10 * time.Second) // the lifecycle's own grace before a kill

@@ -102,6 +102,8 @@ type Model struct {
 	SamplerMatch []string `json:"sampler_match,omitempty"`
 	// Projector is the model's vision projector, if it has one (projector.go).
 	Projector *Projector `json:"projector,omitempty"`
+	// Drafter is an optional paired speculative-decoding drafter model (drafter.go).
+	Drafter *Drafter `json:"drafter,omitempty"`
 }
 
 // TPSPoint is a measured per-stream decode speed with NCpuMoe expert layers on the CPU. It is
@@ -327,7 +329,10 @@ func checkModel(m Model) error {
 	if m.CodenameFull != "" && (m.Codename == "" || !strings.HasPrefix(m.CodenameFull, m.Codename)) {
 		return fmt.Errorf("model %q: codename_full %q must begin with its codename %q", m.ID, m.CodenameFull, m.Codename)
 	}
-	return checkProjector(m)
+	if err := checkProjector(m); err != nil {
+		return err
+	}
+	return checkDrafter(m)
 }
 
 // MaxOverlayModels is how many models one overlay may add.

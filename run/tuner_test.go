@@ -270,6 +270,96 @@ func TestGenerateTuneCandidates(t *testing.T) {
 	}
 }
 
+func TestGenerateTuneCandidatesWithMoEShareAndSpeculation(t *testing.T) {
+	dir := t.TempDir()
+	draftPath := writeTestDFlash2GGUF(t, dir, "Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf")
+
+	hFull := ParseHelp(`
+-m, --model FNAME                       model path
+-b, --batch-size N                      batch size
+-ub, --ubatch-size N                    ubatch size
+-t, --threads N                         cpu threads
+--n-cpu-moe N                           cpu moe layers
+--moe-cache-mib N                       moe cache mib
+--moe-cache-cpu-share F                 moe cache cpu share
+--spec-type none,draft-simple,draft-eagle3,draft-mtp,draft-dflash,draft-dspark,draft-dflash2,ngram-mod  spec type
+--spec-draft-model, -md FNAME           draft model
+--spec-draft-n-max N                    max draft tokens
+`)
+	hOld := ParseHelp(`
+-m, --model FNAME                       model path
+-b, --batch-size N                      batch size
+-ub, --ubatch-size N                    ubatch size
+-t, --threads N                         cpu threads
+--n-cpu-moe N                           cpu moe layers
+--moe-cache-mib N                       moe cache mib
+--spec-type none,ngram-mod              spec type
+`)
+
+	hw := probe.Hardware{Arch: "amd64", CPUName: "AMD Ryzen 7 9800X3D", Cores: 16, PhysicalCores: 8, AVX2: true, RAMTotalMiB: 65536}
+	gpu := probe.GPU{Index: 0, Vendor: "nvidia", Name: "NVIDIA GeForce RTX 4060", PeakBWGbps: 272, PCIeGen: 4, PCIeMaxGen: 4, PCIeWidth: 8, PCIeMaxWidth: 8}
+	baseArgs := []string{"-m", "qwen4.gguf", "-b", "4096", "-ub", "512", "--n-cpu-moe", "40", "--moe-cache-mib", "3072", "--moe-cache-cpu-share", "0.50"}
+
+	cands := GenerateTuneCandidatesWith(baseArgs, nil, []probe.GPU{gpu}, fit.Shape{NCpuMoe: 40, MoeCacheMiB: 3072, MoeCacheCPUShare: 0.50}, hFull, 1500, TuneCandidateOpts{
+		Hardware:       hw,
+		ExpertMiBLayer: 250,
+		DraftPath:      draftPath,
+		HasMTP:         true,
+	})
+	names := make([]string, len(cands))
+	for i, c := range cands {
+		names[i] = c.Name
+	}
+	// Expect MoE CPU-share sweep (0.00, 0.25, 0.75; skipping stock 0.50), CPU thread sweep (8, 4),
+	// ngram-mod, draft-dflash2 n-max sweep (n2, n4, n8, n16), AND simultaneous draft-mtp sweep (n2, n4, n8).
+	for _, want := range []string{
+		"stock", "moeshare-00", "moeshare-25", "moeshare-75",
+		"threads-8", "threads-4",
+		"spec-ngram-mod",
+		"spec-draft-dflash2-n2", "spec-draft-dflash2-n4", "spec-draft-dflash2-n8", "spec-draft-dflash2-n16",
+		"spec-draft-mtp-n2", "spec-draft-mtp-n4", "spec-draft-mtp-n8",
+	} {
+		if !slices.Contains(names, want) {
+			t.Errorf("missing expected candidate %q in %v", want, names)
+		}
+	}
+	if slices.Contains(names, "moeshare-50") {
+		t.Errorf("should not duplicate stock share 0.50: %v", names)
+	}
+	for _, c := range cands {
+		if c.Name == "spec-draft-dflash2-n8" {
+			line := strings.Join(c.Args, " ")
+			if c.SpecType != "draft-dflash2" || c.SpecDraftModel != draftPath || c.SpecDraftNMax != 8 ||
+				!strings.Contains(line, "--spec-type draft-dflash2") || !strings.Contains(line, "--spec-draft-model "+draftPath) || !strings.Contains(line, "--spec-draft-n-max 8") {
+				t.Fatalf("unexpected draft-dflash2 candidate: %+v", c)
+			}
+		}
+	}
+
+	// Built-in MTP head (no external drafter) generates draft-mtp challengers.
+	candsMTP := GenerateTuneCandidatesWith([]string{"-m", "mtp.gguf", "-b", "4096", "-ub", "512"}, nil, []probe.GPU{gpu}, fit.Shape{}, hFull, 2048, TuneCandidateOpts{HasMTP: true})
+	var mtpNames []string
+	for _, c := range candsMTP {
+		mtpNames = append(mtpNames, c.Name)
+	}
+	if !slices.Contains(mtpNames, "spec-draft-mtp-n2") || !slices.Contains(mtpNames, "spec-draft-mtp-n4") || !slices.Contains(mtpNames, "spec-draft-mtp-n8") {
+		t.Fatalf("expected draft-mtp challengers, got %v", mtpNames)
+	}
+
+	// Older llama-server lacking --moe-cache-cpu-share and draft-* skips unsupported challengers safely
+	// (while still allowing supported ngram-mod when advertised by --help).
+	candsOld := GenerateTuneCandidatesWith(baseArgs, nil, []probe.GPU{gpu}, fit.Shape{NCpuMoe: 40, MoeCacheMiB: 3072}, hOld, 1500, TuneCandidateOpts{
+		Hardware:  hw,
+		DraftPath: draftPath,
+		HasMTP:    true,
+	})
+	for _, c := range candsOld {
+		if strings.HasPrefix(c.Name, "moeshare-") || strings.HasPrefix(c.Name, "spec-draft-") {
+			t.Fatalf("old llama-server must skip unsupported challengers, got %q", c.Name)
+		}
+	}
+}
+
 func TestLlamaTuneRunnerWithFakeLlama(t *testing.T) {
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "fakellama")

@@ -67,8 +67,11 @@ type BuildInfo struct {
 	// VMM is what the patched server said of its CUDA buffers ("on (1 device)", "off
 	// (GGML_CUDA_VMM_BUFFERS=0)"), from its last start; empty before one, and for a build that
 	// does not say it.
-	VMM  string     `json:"vmm,omitempty"`
-	Next *BuildNext `json:"next,omitempty"`
+	VMM string `json:"vmm,omitempty"`
+	// Runner is the active inference runtime ("llama", "basalt", or "tempest"); empty defaults to llama.
+	Runner       string     `json:"runner,omitempty"`
+	RunnerReason string     `json:"runner_reason,omitempty"`
+	Next         *BuildNext `json:"next,omitempty"`
 }
 
 // BuildNext is the move to the pin: fetching it beside the build that runs, and running it.
@@ -98,7 +101,7 @@ func (s *Supervisor) buildInfoLocked() *BuildInfo {
 	if id == "" {
 		return nil
 	}
-	b := &BuildInfo{Backend: id, Tag: tag, Patched: catalog.PatchedTag(tag), Rung: -1, VMM: s.vmm}
+	b := &BuildInfo{Backend: id, Tag: tag, Patched: catalog.PatchedTag(tag), Rung: -1, VMM: s.vmm, Runner: string(s.runner), RunnerReason: s.runnerReason}
 	if c := s.catLocked(); c != nil {
 		if a, ok := c.LlamaAsset(tag, id); ok && tag != "" {
 			b.Rung, b.Why = a.Rung, a.RungWhy

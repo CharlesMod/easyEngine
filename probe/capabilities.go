@@ -5,9 +5,27 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math"
+	"regexp"
 	"strconv"
 	"strings"
 )
+
+var reGFXArch = regexp.MustCompile(`\bgfx([0-9]{3,4}[0-9a-f]?)\b`)
+
+// LinkBudget summarizes the probed VRAM, PCIe host-device link, and host RAM/CPU compute
+// bandwidths for a single GPU on a host, used to size partial-offload splits such as
+// --moe-cache-cpu-share.
+type LinkBudget struct {
+	VRAMPeakBWGbps  float64 `json:"vram_peak_bw_gbps,omitempty"`
+	PCIeGen         int     `json:"pcie_gen,omitempty"`
+	PCIeWidth       int     `json:"pcie_width,omitempty"`
+	PCIeBWGbps      float64 `json:"pcie_bw_gbps,omitempty"`
+	HostRAMBWGbps   float64 `json:"host_ram_bw_gbps,omitempty"`
+	CPUOverPCIe     float64 `json:"cpu_over_pcie_ratio,omitempty"`
+	VRAMToPCIeRatio float64 `json:"vram_to_pcie_ratio,omitempty"`
+	HasPCIe         bool    `json:"has_pcie"`
+	HasHostCPU      bool    `json:"has_host_cpu"`
+}
 
 // GPUCapabilities captures hardware traits derived from compute capability, vendor, and
 // interconnect topology so runtime tuning keys off physical capabilities rather than card names.
@@ -213,16 +231,30 @@ func AnalyzeTopology(gpus []GPU) TopologySummary {
 				numaSeen[numa] = true
 			}
 		}
-		fmt.Fprintf(h, "%s|%s|%s|%d|%d|%d|%d|%d\n",
-			strings.ToLower(g.Vendor),
-			strings.ToLower(strings.TrimSpace(g.Name)),
-			strings.TrimSpace(g.ComputeCap),
-			g.VRAMTotalMiB,
-			g.MemBusWidth,
-			EffectivePCIeGen(g),
-			EffectivePCIeWidth(g),
-			numa,
-		)
+		if g.GFXArch != "" {
+			fmt.Fprintf(h, "%s|%s|%s|%s|%d|%d|%d|%d|%d\n",
+				strings.ToLower(g.Vendor),
+				strings.ToLower(strings.TrimSpace(g.Name)),
+				strings.TrimSpace(g.ComputeCap),
+				strings.ToLower(strings.TrimSpace(g.GFXArch)),
+				g.VRAMTotalMiB,
+				g.MemBusWidth,
+				EffectivePCIeGen(g),
+				EffectivePCIeWidth(g),
+				numa,
+			)
+		} else {
+			fmt.Fprintf(h, "%s|%s|%s|%d|%d|%d|%d|%d\n",
+				strings.ToLower(g.Vendor),
+				strings.ToLower(strings.TrimSpace(g.Name)),
+				strings.TrimSpace(g.ComputeCap),
+				g.VRAMTotalMiB,
+				g.MemBusWidth,
+				EffectivePCIeGen(g),
+				EffectivePCIeWidth(g),
+				numa,
+			)
+		}
 	}
 	t.CrossSocket = len(numaSeen) > 1
 	t.AllNVLink = allPairsNVLink(gpus)
@@ -257,4 +289,195 @@ func allPairsNVLink(gpus []GPU) bool {
 		}
 	}
 	return true
+}
+
+// IsBlackwellSM120 reports whether g is an NVIDIA Blackwell sm_120+ consumer/workstation GPU
+// (ComputeCap >= 12.0, e.g. RTX 50-series, RTX PRO Blackwell, GB10). Datacenter sm_100 cards
+// (B100/B200/GB200) and pre-Blackwell architectures return false.
+func IsBlackwellSM120(g GPU) bool {
+	vendor := strings.ToLower(strings.TrimSpace(g.Vendor))
+	if vendor != "" && vendor != "nvidia" {
+		return false
+	}
+	if maj, _, ok := ParseComputeCap(g.ComputeCap); ok {
+		return maj >= 12
+	}
+	name := strings.ToLower(strings.TrimSpace(g.Name))
+	if name == "" {
+		return false
+	}
+	if strings.Contains(name, "b100") || strings.Contains(name, "b200") || strings.Contains(name, "gb200") || strings.Contains(name, "ada") {
+		return false
+	}
+	return strings.Contains(name, "rtx 50") ||
+		strings.Contains(name, "rtx pro 6000") ||
+		strings.Contains(name, "rtx pro 5000") ||
+		strings.Contains(name, "rtx pro 4500") ||
+		strings.Contains(name, "rtx pro 4000") ||
+		strings.Contains(name, "gb10") ||
+		strings.Contains(name, "sm_120") ||
+		strings.Contains(name, "sm120")
+}
+
+// AMDGFXArch returns the normalized lowercase AMD GFX target string (e.g. "gfx1100", "gfx1201")
+// from g.GFXArch when probed, or inferred from well-known AMD Radeon product names.
+func AMDGFXArch(g GPU) string {
+	vendor := strings.ToLower(strings.TrimSpace(g.Vendor))
+	if vendor != "" && vendor != "amd" {
+		return ""
+	}
+	if a := strings.ToLower(strings.TrimSpace(g.GFXArch)); strings.HasPrefix(a, "gfx") {
+		return a
+	}
+	name := strings.ToLower(strings.TrimSpace(g.Name))
+	if name == "" {
+		return ""
+	}
+	if m := reGFXArch.FindString(name); m != "" {
+		return m
+	}
+	switch {
+	// RDNA 4
+	case strings.Contains(name, "rx 9070"):
+		return "gfx1201"
+	case strings.Contains(name, "rx 9060"):
+		return "gfx1200"
+	// RDNA 3.5 (Strix Halo)
+	case strings.Contains(name, "8060s"), strings.Contains(name, "8050s"), strings.Contains(name, "strix halo"):
+		return "gfx1151"
+	// RDNA 3
+	case strings.Contains(name, "rx 7900"), strings.Contains(name, "w7900"), strings.Contains(name, "w7800"):
+		return "gfx1100"
+	case strings.Contains(name, "rx 7800"), strings.Contains(name, "rx 7700"):
+		return "gfx1101"
+	case strings.Contains(name, "rx 7600"):
+		return "gfx1102"
+	// RDNA 2
+	case strings.Contains(name, "rx 6950"), strings.Contains(name, "rx 6900"), strings.Contains(name, "rx 6800"), strings.Contains(name, "w6800"):
+		return "gfx1030"
+	case strings.Contains(name, "rx 6750"), strings.Contains(name, "rx 6700"):
+		return "gfx1031"
+	case strings.Contains(name, "rx 6650"), strings.Contains(name, "rx 6600"):
+		return "gfx1032"
+	case strings.Contains(name, "rx 6500"), strings.Contains(name, "rx 6400"):
+		return "gfx1034"
+	}
+	return ""
+}
+
+// IsAMDRDNA2To4 reports whether g is an AMD RDNA 2, RDNA 3, RDNA 3.5, or RDNA 4 GPU
+// (gfx103x, gfx110x, gfx115x, gfx120x). RDNA 1 (gfx101x), Vega, CDNA, and non-AMD GPUs return false.
+func IsAMDRDNA2To4(g GPU) bool {
+	if strings.ToLower(strings.TrimSpace(g.Vendor)) != "amd" {
+		return false
+	}
+	arch := AMDGFXArch(g)
+	return strings.HasPrefix(arch, "gfx103") ||
+		strings.HasPrefix(arch, "gfx110") ||
+		strings.HasPrefix(arch, "gfx115") ||
+		strings.HasPrefix(arch, "gfx120")
+}
+
+// EstimateHostRAMBandwidthGBs estimates sustainable host RAM/CPU MoE GEMV bandwidth (GB/s)
+// from probed CPU/RAM topology (physical cores, multi-CCD L3 domains, AVX2, hybrid layout).
+// Returns 0 when host CPU topology is unknown.
+func EstimateHostRAMBandwidthGBs(hw Hardware) float64 {
+	phys := hw.PhysicalCores
+	if phys <= 0 {
+		if hw.Cores <= 0 {
+			return 0
+		}
+		if hw.Arch == "arm64" || hw.Cores <= 4 {
+			phys = hw.Cores
+		} else {
+			phys = hw.Cores / 2
+		}
+	}
+	effCores := float64(phys)
+	if hw.HybridCPU && phys > 4 {
+		// E-cores stall ggml thread barriers; effective GEMV throughput tracks P-core share.
+		effCores = math.Max(4, effCores*0.67)
+	}
+	name := strings.ToLower(strings.TrimSpace(hw.CPUName))
+	if strings.Contains(name, "apple m") {
+		if peak := PeakBandwidthGBs(name); peak > 0 {
+			return math.Round(peak*0.65*10) / 10
+		}
+	}
+
+	// Conservative sustainable host DRAM read bandwidth for quantized MoE GEMV.
+	var chanBW float64
+	switch {
+	case strings.Contains(name, "epyc") || strings.Contains(name, "threadripper") ||
+		(strings.Contains(name, "xeon") && phys >= 16) ||
+		(hw.L3Cores > 0 && phys >= 24):
+		// Multi-channel server / HEDT memory controllers (4-12 channels).
+		chanBW = 110
+		if phys >= 32 {
+			chanBW = 160
+		}
+	case strings.Contains(name, "core ultra") ||
+		strings.Contains(name, "ryzen") && (strings.Contains(name, " 7") || strings.Contains(name, " 8") || strings.Contains(name, " 9") || strings.Contains(name, " ai ")) ||
+		strings.Contains(name, "i9-13") || strings.Contains(name, "i9-14") ||
+		strings.Contains(name, "i7-13") || strings.Contains(name, "i7-14") ||
+		strings.Contains(name, "i5-13") || strings.Contains(name, "i5-14"):
+		// Modern DDR5 dual-channel desktop/workstation.
+		chanBW = 64
+	case hw.AVX2 || hw.Arch == "arm64":
+		// Standard DDR4 dual-channel desktop/workstation.
+		chanBW = 40
+	default:
+		chanBW = 24
+	}
+
+	// Per-core quantized dequant+GEMV saturation cap.
+	perCoreGBs := 6.5
+	if !hw.AVX2 && hw.Arch != "arm64" {
+		perCoreGBs = 4.0
+	}
+	if hw.L3Cores > 0 && phys > hw.L3Cores {
+		// Multi-CCD / multi-socket adds mild cross-domain synchronization overhead.
+		effCores *= 0.90
+	}
+	bw := math.Min(chanBW, effCores*perCoreGBs)
+	if bw <= 0 {
+		return 0
+	}
+	return math.Round(bw*10) / 10
+}
+
+// EstimateLinkBudget computes the VRAM, PCIe host-device, and host RAM/CPU link budget for GPU g on hw.
+func EstimateLinkBudget(hw Hardware, g GPU) LinkBudget {
+	b := LinkBudget{
+		PCIeGen:   EffectivePCIeGen(g),
+		PCIeWidth: EffectivePCIeWidth(g),
+	}
+	vramBW := g.PeakBWGbps
+	if vramBW <= 0 {
+		vramBW = PeakBandwidthGBs(g.Name)
+	}
+	b.VRAMPeakBWGbps = vramBW
+
+	pcieBW := g.PCIeBWGbps
+	if pcieBW <= 0 {
+		pcieBW = PCIeBandwidthGBs(b.PCIeGen, b.PCIeWidth)
+	}
+	if pcieBW > 0 {
+		b.PCIeBWGbps = pcieBW
+		b.HasPCIe = true
+	}
+
+	hostBW := EstimateHostRAMBandwidthGBs(hw)
+	if hostBW > 0 {
+		b.HostRAMBWGbps = hostBW
+		b.HasHostCPU = true
+	}
+
+	if b.HasPCIe && b.HasHostCPU {
+		b.CPUOverPCIe = math.Round((b.HostRAMBWGbps/b.PCIeBWGbps)*100) / 100
+	}
+	if b.VRAMPeakBWGbps > 0 && b.HasPCIe {
+		b.VRAMToPCIeRatio = math.Round((b.VRAMPeakBWGbps/b.PCIeBWGbps)*10) / 10
+	}
+	return b
 }

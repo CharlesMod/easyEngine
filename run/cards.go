@@ -137,14 +137,20 @@ type FitAsk struct {
 	// CreditMiB is card memory held by a process of ours that the shape replaces (a mind being
 	// re-formed): it is not counted as another's.
 	CreditMiB int `json:"-"`
-	// what a mind adds to the footprint (run/mindfill.go): its MTP head's draft context, the draft's
-	// cache types, the -ub it is laid with, and any explicit --n-cpu-moe / --moe-cache-mib sizing
+	// what a mind adds to the footprint (run/mindfill.go, run/draft.go): its MTP head or external
+	// drafter (draft-dflash, draft-dflash2, draft-dspark, draft-eagle3, draft-simple), the draft's
+	// cache types, -ngld, --spec-draft-n-max, -ub, and any explicit --n-cpu-moe / --moe-cache-mib sizing
 	mtp            bool
 	ub             int
 	nCpuMoe        int
 	moeCacheMiB    int
 	noMoeCache     bool
 	draftK, draftV string
+	draftPath      string
+	draftTypes     []string
+	draftNMax      int
+	draftNGL       int
+	draftUB        int
 }
 
 // CardFit is the verdict on one set of cards: one card, or several split by layer.
@@ -179,8 +185,9 @@ type FitAnswer struct {
 	Alone     []CardFit `json:"alone"`
 	Across    *CardFit  `json:"across,omitempty"`
 
-	moe              bool
-	activeWeightsMiB float64
+	moe               bool
+	activeWeightsMiB  float64
+	expertMiBPerLayer float64
 }
 
 // ErrNoFitModel is a FitAsk that names no model the engine can read.
@@ -192,6 +199,14 @@ func (s *Supervisor) footprintFor(model, path, kv string) (fit.Footprint, string
 	if path != "" {
 		if !filepath.IsAbs(path) {
 			return fit.Footprint{}, "", "", fmt.Errorf("%w: a path must be absolute", ErrNoFitModel)
+		}
+		if IsBasaltPack(path) {
+			sz, err := basaltPackSize(path)
+			if err != nil {
+				return fit.Footprint{}, "", "", fmt.Errorf("%w: %v", ErrNoFitModel, err)
+			}
+			fp, err := fit.SeedFromBytes(sz, true, kv)
+			return fp, "", path, err
 		}
 		info, err := plan.ReadInfo(path)
 		if err != nil {
@@ -318,6 +333,7 @@ func (s *Supervisor) fitWithKV(a FitAsk, hw probe.Hardware, sums map[int]gpusens
 		return FitAnswer{}, err
 	}
 	fp = s.mtpSeed(fp, path, a)
+	fp = s.draftSeed(fp, path, a)
 	fp = moeOffloadSeed(fp, a)
 	room := func(i int) (fit.Room, bool) {
 		sum, ok := sums[i]
@@ -337,6 +353,7 @@ func (s *Supervisor) fitWithKV(a FitAsk, hw probe.Hardware, sums map[int]gpusens
 		Model: id, Path: path, Ctx: a.Ctx, Slots: a.Slots, KVType: a.KVType,
 		Estimated: fp.Estimated, Basis: fit.Predicted, Alone: []CardFit{},
 		moe: fp.MoE, activeWeightsMiB: activeWeightsMiB(path, fp),
+		expertMiBPerLayer: fp.ExpertMiBPerLayer,
 	}
 	sets := [][]int{}
 	if len(a.Cards) > 0 {

@@ -745,6 +745,9 @@ func (s *Supervisor) yieldNow(d yield.Decision) {
 		s.setPhase("yielded", "Paused while "+d.Reason+" runs")
 	}
 	if s.inflightNow() == 0 { // a reply cut by the drain's end leaves its slot half-written: nothing kept
+		if kvt := s.KVTierSettings(); !strings.EqualFold(kvt.Mode, "off") && kvt.ParkOnPressure {
+			s.parkMainIdleContexts(s.srv, false)
+		}
 		s.keepContexts("a yield to "+d.Reason, true)
 	}
 	s.stopServerLocked()

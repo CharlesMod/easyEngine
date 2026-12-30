@@ -166,6 +166,13 @@ func TestMindParkSeedForkOnRestoreAndPreload(t *testing.T) {
 	if _, err := pk.saveSeed("seed:websearch", sl, nil, "bees"); err != nil {
 		t.Fatalf("saveSeed: %v", err)
 	}
+	beforeDup := len(actions)
+	if _, err := pk.saveSeed("seed:websearch", sl, nil, "bees"); err != nil {
+		t.Fatalf("duplicate saveSeed: %v", err)
+	}
+	if len(actions) != beforeDup {
+		t.Fatalf("duplicate saveSeed rewrote existing seed on disk: actions=%v", actions)
+	}
 	rel()
 
 	// Preload an unknown key with no seed -> cold without evicting slot 0!

@@ -400,6 +400,14 @@ func (pk *mindPark) saveSeed(seedKey string, slot int, logf func(string, ...any)
 		pk.mu.Unlock()
 		return 0, fmt.Errorf("slot %d out of range", slot)
 	}
+	if ent := pk.parked[seedKey]; ent != nil && ent.Seed && ent.File != "" {
+		if st, serr := os.Stat(filepath.Join(pk.slotsDir, ent.File)); serr == nil && !st.IsDir() && st.Size() > 0 {
+			toks := ent.Tokens
+			ent.LastUse = time.Now()
+			pk.mu.Unlock()
+			return toks, nil
+		}
+	}
 	callFn := pk.slotCall
 	baseURL := pk.baseURL
 	slotsDir := pk.slotsDir

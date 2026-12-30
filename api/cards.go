@@ -128,6 +128,10 @@ func mindFail(w http.ResponseWriter, err error) {
 func (a *API) mindProxy(w http.ResponseWriter, r *http.Request) {
 	rest := strings.TrimPrefix(r.URL.Path, "/minds/")
 	name, path, _ := strings.Cut(rest, "/")
+	if path == "prepare" || path == "engine/v1/prepare" {
+		a.mindPrepareRoute(w, r, name)
+		return
+	}
 	var body []byte
 	if r.Body != nil && r.Method == http.MethodPost {
 		body, _ = io.ReadAll(io.LimitReader(r.Body, maxSamplerBody))
@@ -153,6 +157,49 @@ func (a *API) mindProxy(w http.ResponseWriter, r *http.Request) {
 			w.Write(o.reply)
 		}
 		return
+	}
+}
+
+func (a *API) mindPrepareRoute(w http.ResponseWriter, r *http.Request, mind string) {
+	switch r.Method {
+	case http.MethodGet:
+		st := a.S.MindParkStatus(mind)
+		if !st.Ready {
+			writeJSON(w, http.StatusServiceUnavailable, st)
+			return
+		}
+		writeJSON(w, http.StatusOK, st)
+	case http.MethodPost:
+		var in struct {
+			Key      string `json:"key"`
+			Seed     string `json:"seed"`
+			Priority *int   `json:"priority,omitempty"`
+		}
+		if r.Body != nil {
+			_ = json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&in)
+		}
+		if in.Key == "" {
+			in.Key = strings.TrimSpace(r.Header.Get(run.ContextKeyHeader))
+		}
+		if in.Seed == "" {
+			in.Seed = strings.TrimSpace(r.Header.Get(run.ContextSeedHeader))
+		}
+		prio := run.PriorityOf(r.Header)
+		if in.Priority != nil && *in.Priority >= 0 {
+			prio = *in.Priority
+		}
+		res := a.S.MindPreloadContext(r.Context(), mind, in.Key, in.Seed, prio)
+		if res.State == "not_ready" {
+			writeJSON(w, http.StatusServiceUnavailable, res)
+			return
+		}
+		if res.State != "" {
+			w.Header().Set(run.ContextStateHeader, res.State)
+		}
+		writeJSON(w, http.StatusOK, res)
+	default:
+		w.Header().Set("Allow", "GET, POST")
+		failCode(w, http.StatusMethodNotAllowed, "method_not_allowed", "use GET or POST")
 	}
 }
 
@@ -204,6 +251,11 @@ func (a *API) mindOnce(w http.ResponseWriter, r *http.Request, name, path string
 	r2.Header.Del(run.PriorityHeader)
 	ctxKey := strings.TrimSpace(r2.Header.Get(run.ContextKeyHeader))
 	r2.Header.Del(run.ContextKeyHeader)
+	ctxSeed := strings.TrimSpace(r2.Header.Get(run.ContextSeedHeader))
+	r2.Header.Del(run.ContextSeedHeader)
+	saveSeedRaw := strings.TrimSpace(r2.Header.Get(run.ContextSaveSeedHeader))
+	saveSeed := saveSeedRaw == "1" || strings.EqualFold(saveSeedRaw, "true")
+	r2.Header.Del(run.ContextSaveSeedHeader)
 	if len(att) > 64 {
 		att = "-"
 	}
@@ -227,9 +279,19 @@ func (a *API) mindOnce(w http.ResponseWriter, r *http.Request, name, path string
 			return // the caller left while it waited
 		}
 		defer release()
+		respStatus := 0
 		if ctxKey != "" {
-			chosenSlot, ctxState, releaseCtx := a.S.MindPrepareContext(r2.Context(), name, ctxKey, asked)
-			defer releaseCtx()
+			chosenSlot, ctxState, releaseCtx := a.S.MindPrepareContextWithOptions(r2.Context(), name, ctxKey, ctxSeed, asked, prio)
+			defer func() {
+				if saveSeed && respStatus >= 200 && respStatus < 300 && chosenSlot >= 0 {
+					saveKey := ctxSeed
+					if saveKey == "" {
+						saveKey = ctxKey
+					}
+					_, _ = a.S.MindSaveSeed(context.Background(), name, saveKey, chosenSlot)
+				}
+				releaseCtx()
+			}()
 			if ctxState != "" {
 				w.Header().Set(run.ContextStateHeader, ctxState)
 			}
@@ -242,6 +304,7 @@ func (a *API) mindOnce(w http.ResponseWriter, r *http.Request, name, path string
 		r2.Header.Del("Accept-Encoding") // a compressed reply could not be read for its timings
 		tap := a.tapHealth(nil, name, client, slot)
 		p.ModifyResponse = func(resp *http.Response) error {
+			respStatus = resp.StatusCode
 			if mayWiden && resp.StatusCode == http.StatusBadRequest {
 				b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
 				resp.Body.Close()

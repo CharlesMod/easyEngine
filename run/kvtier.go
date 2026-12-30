@@ -14,6 +14,8 @@ const parkIndexFile = "park-index.json"
 var (
 	// parkFileRe matches engine-owned named context KV snapshot files (mindpark.go).
 	parkFileRe = regexp.MustCompile(`^park-[0-9a-f]{16}\.bin$`)
+	// seedFileRe matches engine-owned immutable seed KV snapshot files (mindpark.go).
+	seedFileRe = regexp.MustCompile(`^seed-[0-9a-f]{16}\.bin$`)
 	// mindSlotFileRe matches engine-owned per-mind slot save files (<model>-slot<N>.bin and
 	// legacy <model>-<ctx>-<slot>.bin).
 	mindSlotFileRe = regexp.MustCompile(`^[A-Za-z0-9._-]+-(slot[0-9]+|[0-9]+-[0-9]+)\.bin$`)
@@ -29,7 +31,7 @@ func isManagedSlotBin(name string) bool {
 	if strings.ContainsAny(name, `/\`) || filepath.Base(name) != name {
 		return false
 	}
-	return parkFileRe.MatchString(name) || slotFileRe.MatchString(name) || mindSlotFileRe.MatchString(name)
+	return parkFileRe.MatchString(name) || seedFileRe.MatchString(name) || slotFileRe.MatchString(name) || mindSlotFileRe.MatchString(name)
 }
 
 // confineSlotPath verifies that name is a managed slot .bin file confined strictly inside

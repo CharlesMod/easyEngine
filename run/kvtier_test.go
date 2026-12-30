@@ -162,7 +162,7 @@ func TestKVTierParkIndexPersistenceRehydrationAndInvalidation(t *testing.T) {
 	pk1 := newMindParkWith(m, dir, 1<<20, 2)
 	pk1.slotCall = mockSlot
 
-	sl, st, rel := pk1.prepare(context.Background(), "sess-a", -1, nil, "coder")
+	sl, st, rel := pk1.prepare(context.Background(), "sess-a", "", -1, 2, nil, "coder")
 	if sl != 0 || st != "cold" {
 		t.Fatalf("sess-a cold = (%d, %q)", sl, st)
 	}
@@ -179,7 +179,7 @@ func TestKVTierParkIndexPersistenceRehydrationAndInvalidation(t *testing.T) {
 	// and transparently restores sess-a on first request!
 	pk2 := newMindParkWith(m, dir, 1<<20, 2)
 	pk2.slotCall = mockSlot
-	sl, st, rel = pk2.prepare(context.Background(), "sess-a", -1, nil, "coder")
+	sl, st, rel = pk2.prepare(context.Background(), "sess-a", "", -1, 2, nil, "coder")
 	if sl != 0 || st != "ram_restored" {
 		t.Fatalf("after restart sess-a = (%d, %q), want (0, ram_restored)", sl, st)
 	}
@@ -187,7 +187,7 @@ func TestKVTierParkIndexPersistenceRehydrationAndInvalidation(t *testing.T) {
 
 	// Exercise maxFiles=2 cap in mindPark.evictLocked(): park 3 distinct contexts -> cap at 2.
 	for _, k := range []string{"sess-b", "sess-c", "sess-d"} {
-		_, _, r := pk2.prepare(context.Background(), k, -1, nil, "coder")
+		_, _, r := pk2.prepare(context.Background(), k, "", -1, 2, nil, "coder")
 		r()
 	}
 	pk2.mu.Lock()
@@ -235,9 +235,9 @@ func TestKVTierParkIdleSlotsSkipsBusyAndErasesIdle(t *testing.T) {
 	}
 
 	// Slot 0 becomes idle; slot 1 remains busy (in-flight request).
-	sl0, _, rel0 := pk.prepare(context.Background(), "idle-ctx", -1, nil, "multi")
+	sl0, _, rel0 := pk.prepare(context.Background(), "idle-ctx", "", -1, 2, nil, "multi")
 	rel0()
-	sl1, _, rel1 := pk.prepare(context.Background(), "busy-ctx", -1, nil, "multi")
+	sl1, _, rel1 := pk.prepare(context.Background(), "busy-ctx", "", -1, 2, nil, "multi")
 	defer rel1()
 	if sl0 != 0 || sl1 != 1 {
 		t.Fatalf("slots = (%d, %d), want (0, 1)", sl0, sl1)
@@ -296,13 +296,13 @@ func TestMainPrepareContextRaceAndPrePark(t *testing.T) {
 	}, dir, 1<<20, 4)
 	pk.baseURL = srvHTTP.URL
 
-	_, st1, rel1 := pk.prepare(context.Background(), "alpha", -1, nil, "main")
+	_, st1, rel1 := pk.prepare(context.Background(), "alpha", "", -1, 2, nil, "main")
 	rel1()
-	_, st2, rel2 := pk.prepare(context.Background(), "alpha", -1, nil, "main")
+	_, st2, rel2 := pk.prepare(context.Background(), "alpha", "", -1, 2, nil, "main")
 	rel2()
-	_, st3, rel3 := pk.prepare(context.Background(), "beta", -1, nil, "main")
+	_, st3, rel3 := pk.prepare(context.Background(), "beta", "", -1, 2, nil, "main")
 	rel3()
-	_, st4, rel4 := pk.prepare(context.Background(), "alpha", -1, nil, "main")
+	_, st4, rel4 := pk.prepare(context.Background(), "alpha", "", -1, 2, nil, "main")
 	rel4()
 	if st1 != "cold" || st2 != "vram_hit" || st3 != "cold" || st4 != "park_swapped" {
 		t.Fatalf("states = (%s, %s, %s, %s)", st1, st2, st3, st4)

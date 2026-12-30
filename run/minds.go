@@ -1140,7 +1140,8 @@ func (s *Supervisor) startMind(ctx context.Context, a MindAsk) (Mind, error) {
 						s.minds.mu.Lock()
 						m := mr.Mind
 						s.minds.mu.Unlock()
-						refill := s.layBackMind(m, url, slots)
+						refill, held := s.layBackMind(m, url, slots)
+						s.recoverParkOnLayBack(mr, held)
 						mark("laid back")
 						loadMu.Lock()
 						took := append(append([]Took(nil), load...), Took{"total", time.Since(t0).Seconds()})
@@ -1275,6 +1276,7 @@ func (s *Supervisor) stopMind(name string, skipSave bool) error {
 			if kvt := s.KVTierSettings(); !strings.EqualFold(kvt.Mode, "off") && kvt.ParkOnPressure && m.park != nil {
 				m.park.parkIdleSlots(false, s.logf, name)
 			}
+			s.saveParkOnStop(m)
 			s.saveMindSlots(m.Mind)
 		}
 		m.proc.Stop(10 * time.Second) // the lifecycle's own grace before a kill
@@ -1349,7 +1351,7 @@ func numaNodeOf(pci string) (int, bool) {
 // layBackMind restores each slot of m from the file its last stop saved (a file of another model
 // or shape is not there, by its name), and starts the mind's cache health count with what each
 // slot holds now, or why a saved context is not there.
-func (s *Supervisor) layBackMind(m Mind, url, slots string) (refill map[int][]int32) {
+func (s *Supervisor) layBackMind(m Mind, url, slots string) (refill map[int][]int32, held map[int]int) {
 	held, lost := map[int]int{}, map[int]string{}
 	refill = map[int][]int32{}
 	toks := slotTokens(slots)
@@ -1389,7 +1391,7 @@ func (s *Supervisor) layBackMind(m Mind, url, slots string) (refill map[int][]in
 		}
 	}
 	s.healthLaid(m.Name, held, lost)
-	return refill
+	return refill, held
 }
 
 // slotFileTokens reads the tokens at the head of a llama-server slot file (magic "ggsq", version,

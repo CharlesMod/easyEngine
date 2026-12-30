@@ -192,7 +192,7 @@ func (s *Supervisor) contextsInit() {
 	os.Chmod(dir, 0o700)
 	if ents, err := os.ReadDir(dir); err == nil {
 		for _, e := range ents {
-			if parkFileRe.MatchString(e.Name()) {
+			if isParkOrSeedFile(e.Name()) {
 				safeRemoveSlotFile(dir, e.Name())
 			}
 		}
@@ -463,7 +463,7 @@ func (s *Supervisor) keepContexts(why string, yielding bool) {
 		if pk != nil {
 			pk.mu.Lock()
 			for _, e := range pk.parked {
-				protect[e.file] = true
+				protect[e.File] = true
 			}
 			pk.mu.Unlock()
 		}

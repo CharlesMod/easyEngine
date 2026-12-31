@@ -118,8 +118,8 @@ func (s *Supervisor) takeTurn(ctx context.Context, a MindAsk) (ans FitAnswer, do
 	var once bool
 	done = func() {
 		mr.mu.Lock()
-		defer mr.mu.Unlock()
 		if once {
+			mr.mu.Unlock()
 			return
 		}
 		once = true
@@ -142,6 +142,11 @@ func (s *Supervisor) takeTurn(ctx context.Context, a MindAsk) (ans FitAnswer, do
 			}
 		}
 		s.turnPokeLocked()
+		idleAfterSwap := len(t.waiters) == 0 && t.swapping == nil
+		mr.mu.Unlock()
+		if idleAfterSwap {
+			s.roomEvent(false)
+		}
 	}
 	var drainBy <-chan time.Time
 	cut := false
@@ -161,7 +166,10 @@ func (s *Supervisor) takeTurn(ctx context.Context, a MindAsk) (ans FitAnswer, do
 		return ctx.Err() == nil
 	}
 	for {
-		if t.waiters[0] != w || (t.swapping != nil && t.swapping != w) {
+		// Once a waiter holds the swap gate (t.swapping == w), it owns the room
+		// until done() releases it; never yield mid-swap to a higher-priority
+		// newcomer sorting into t.waiters[0], or both deadlock permanently.
+		if (t.swapping != nil && t.swapping != w) || (t.swapping == nil && t.waiters[0] != w) {
 			if !wait(nil) {
 				mr.mu.Unlock()
 				return ans, done, ctx.Err()

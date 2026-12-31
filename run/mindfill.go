@@ -480,6 +480,10 @@ func (s *Supervisor) roomEvent(freed bool) {
 // re-forming holds calls at the door; it is done only while no call is in the air.
 func (s *Supervisor) growMinds() {
 	s.minds.mu.Lock()
+	if s.minds.turn.swapping != nil || len(s.minds.turn.waiters) > 0 {
+		s.minds.mu.Unlock()
+		return
+	}
 	var names []string
 	for n, m := range s.minds.m {
 		hi := m.ask.Ctx
@@ -515,7 +519,8 @@ func (m *mindRun) triedOnce(seq uint64) bool {
 func (s *Supervisor) growMind(name string) {
 	s.minds.mu.Lock()
 	m := s.minds.m[name]
-	if m == nil || m.Phase != "ready" || m.InFlight > 0 || s.minds.shaping[name] != nil {
+	if m == nil || m.Phase != "ready" || m.InFlight > 0 || s.minds.shaping[name] != nil ||
+		s.minds.turn.swapping != nil || len(s.minds.turn.waiters) > 0 {
 		s.minds.mu.Unlock()
 		return
 	}

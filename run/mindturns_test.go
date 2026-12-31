@@ -302,3 +302,51 @@ func TestMindCallNoRoomIs503(t *testing.T) {
 		t.Errorf("unknown: %d %s", c, body)
 	}
 }
+
+// Regression test for the turn-gate AB-BA deadlock: when a lower-priority mind
+// (b, prio=5) has already claimed t.swapping to stop a victim (a) and a
+// higher-priority mind (c, prio=0) arrives mid-swap and sorts into t.waiters[0],
+// b must finish its swap and release t.swapping instead of blocking on
+// t.waiters[0] while c blocks on t.swapping.
+func TestMindsTurnNoDeadlockWhenHigherPrioArrivesMidSwap(t *testing.T) {
+	e, s := turnsEnv(t, "")
+	e.Llama["FAKELLAMA_SAVE_DELAY"] = "400ms"
+	nameTurns(t, s, e, "a", "b", "c")
+	if _, err := s.StartMind(context.Background(), mindAsk(e, "a", true)); err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan string, 2)
+	go func() {
+		if _, ok := callMind(s, "b", 5); ok {
+			done <- "b"
+		} else {
+			done <- "b:fail"
+		}
+	}()
+	// Wait until b has started laying (and entered StopMind("a") holding t.swapping).
+	until(t, "b entered laying", func() bool { return phaseOf(s, "b") == "laying" })
+	// Higher-priority c arrives while b is mid-swap and sorts ahead of b in t.waiters.
+	go func() {
+		if _, ok := callMind(s, "c", 0); ok {
+			done <- "c"
+		} else {
+			done <- "c:fail"
+		}
+	}()
+
+	got := map[string]bool{}
+	dctx, dcancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer dcancel()
+	for i := 0; i < 2; i++ {
+		select {
+		case res := <-done:
+			got[res] = true
+		case <-dctx.Done():
+			t.Fatalf("deadlock detected while higher-priority waiter arrived mid-swap; got=%v minds=%+v", got, s.Minds())
+		}
+	}
+	if !got["b"] || !got["c"] {
+		t.Fatalf("expected both b and c to complete cleanly, got %v", got)
+	}
+}

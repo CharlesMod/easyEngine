@@ -412,6 +412,7 @@ func (s *Supervisor) reformMind(name string, in ShapeAsk, why string, auto bool)
 	if m.proc != nil {
 		m.proc.Stop(10 * time.Second) // the lifecycle's own grace before a kill
 	}
+	s.turnPoke()
 	if in.Slots != out.From[0] { // attachments keep the slots that are still there
 		s.resizeSeats(name, in.Slots)
 	}

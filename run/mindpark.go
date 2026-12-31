@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -28,7 +30,8 @@ const (
 
 const (
 	defaultParkMaxBytes = 4 << 30 // 4 GiB default bounded LRU cap per cache dir (matches settings.DefaultSlotCacheMaxMiB)
-	minParkTokens       = 256     // skip saving tiny/empty slots
+	minParkTokens       = 4096    // skip disk-parking small contexts that are faster to re-prefill than serialize (hybrid states can be ~600 MiB)
+	minSeedTokens       = 512     // immutable Band-1 seeds are saved once and reused across many turns
 )
 
 type parkSlot struct {
@@ -97,8 +100,55 @@ type mindPark struct {
 	slots      []parkSlot
 	parked     map[string]*parkedEntry
 	savedLive  []parkSlotSnapshot // loaded from park-index.json; bound onto slots that layBackMind restored
-	// slotCall overrides slotCallMind in deterministic unit tests.
-	slotCall func(url, action, file string, slot int) (int, error)
+	// slotCall and slotTokens override HTTP calls in deterministic unit tests.
+	slotCall   func(url, action, file string, slot int) (int, error)
+	slotTokens func(url string, slot int) (int, bool)
+}
+
+// slotTokensMind reads slot's current cached token count from llama-server's
+// in-memory GET /slots metadata before issuing a blocking disk action=save.
+func slotTokensMind(baseURL string, slot int) (int, bool) {
+	if baseURL == "" || slot < 0 {
+		return 0, false
+	}
+	// Clock: a short timeout on one local loopback metadata read.
+	c := &http.Client{Timeout: 2 * time.Second}
+	r, err := c.Get(baseURL + "/slots")
+	if err != nil {
+		return 0, false
+	}
+	defer r.Body.Close()
+	if r.StatusCode != http.StatusOK {
+		return 0, false
+	}
+	var raw []struct {
+		ID            int `json:"id"`
+		NPromptTokens int `json:"n_prompt_tokens"`
+		NTokens       int `json:"n_tokens"`
+	}
+	if json.NewDecoder(io.LimitReader(r.Body, 1<<22)).Decode(&raw) != nil {
+		return 0, false
+	}
+	for _, x := range raw {
+		if x.ID == slot {
+			toks := x.NPromptTokens
+			if x.NTokens > toks {
+				toks = x.NTokens
+			}
+			return toks, true
+		}
+	}
+	return 0, false
+}
+
+func shouldSkipSmallPark(tokensFn func(string, int) (int, bool), baseURL string, slot int) (int, bool) {
+	if tokensFn == nil {
+		return 0, false
+	}
+	if toks, ok := tokensFn(baseURL, slot); ok && toks < minParkTokens {
+		return toks, true
+	}
+	return 0, false
 }
 
 func newMindPark(m Mind, slotsDir string, maxBytes int64) *mindPark {
@@ -130,6 +180,7 @@ func newMindParkWith(m Mind, slotsDir string, maxBytes int64, maxFiles int) *min
 		slots:      make([]parkSlot, n),
 		parked:     map[string]*parkedEntry{},
 		slotCall:   slotCallMind,
+		slotTokens: slotTokensMind,
 	}
 	pk.rehydrateFromDisk()
 	return pk
@@ -303,6 +354,7 @@ func (s *Supervisor) saveParkOnStop(mr *mindRun) {
 		}
 	}
 	callFn := pk.slotCall
+	tokensFn := pk.slotTokens
 	baseURL := pk.baseURL
 	slotsDir := pk.slotsDir
 	maxBytes := pk.maxBytes
@@ -310,6 +362,9 @@ func (s *Supervisor) saveParkOnStop(mr *mindRun) {
 
 	if maxBytes > 0 {
 		for _, req := range toPark {
+			if _, skip := shouldSkipSmallPark(tokensFn, baseURL, req.slot); skip {
+				continue
+			}
 			f := parkFileName(req.key)
 			full, ok := confineSlotPath(slotsDir, f)
 			if !ok {
@@ -538,6 +593,7 @@ func (pk *mindPark) parkIdleSlots(erase bool, logf func(string, ...any), mind st
 		}
 	}
 	callFn := pk.slotCall
+	tokensFn := pk.slotTokens
 	baseURL := pk.baseURL
 	slotsDir := pk.slotsDir
 	pk.mu.Unlock()
@@ -556,6 +612,19 @@ func (pk *mindPark) parkIdleSlots(erase bool, logf func(string, ...any), mind st
 	}()
 
 	for _, t := range todo {
+		if _, skip := shouldSkipSmallPark(tokensFn, baseURL, t.slot); skip {
+			if erase {
+				if _, eerr := callFn(baseURL, "erase", "", t.slot); eerr == nil {
+					pk.mu.Lock()
+					if t.slot >= 0 && t.slot < len(pk.slots) {
+						pk.slots[t.slot].key = ""
+					}
+					pk.saveIndexLocked()
+					pk.mu.Unlock()
+				}
+			}
+			continue
+		}
 		file := parkFileName(t.key)
 		full, ok := confineSlotPath(slotsDir, file)
 		if !ok {
@@ -650,7 +719,7 @@ func (pk *mindPark) saveSeed(seedKey string, slot int, logf func(string, ...any)
 	if err != nil {
 		return 0, err
 	}
-	if n < minParkTokens {
+	if n < minSeedTokens {
 		safeRemoveSlotFile(slotsDir, f)
 		return n, nil
 	}
@@ -815,6 +884,7 @@ func (pk *mindPark) prepare(_ context.Context, key, seedKey string, askedSlot, p
 		}
 	}
 	callFn := pk.slotCall
+	tokensFn := pk.slotTokens
 	baseURL := pk.baseURL
 	slotsDir := pk.slotsDir
 	pk.mu.Unlock()
@@ -833,36 +903,44 @@ func (pk *mindPark) prepare(_ context.Context, key, seedKey string, askedSlot, p
 	}
 
 	// Step A: Park the displaced context's KV state before overwriting this slot.
-	// Never overwrite an immutable seed entry with a mutable conversation snapshot.
+	// Never overwrite an immutable seed entry with a mutable conversation snapshot,
+	// and skip blocking disk saves for small contexts (< minParkTokens) that are
+	// faster to re-prefill than to serialize to disk.
 	didParkOld := false
 	if oldKey != "" && oldKey != key && !oldIsSeed && pk.maxBytes > 0 {
-		oldFile := parkFileName(oldKey)
-		if full, ok := confineSlotPath(slotsDir, oldFile); ok {
-			n, err := callFn(baseURL, "save", oldFile, chosen)
-			if err == nil && n >= minParkTokens {
-				var sz int64
-				if st, serr := os.Lstat(full); serr == nil && st.Mode().IsRegular() {
-					sz = st.Size()
+		if toks, skip := shouldSkipSmallPark(tokensFn, baseURL, chosen); skip {
+			if logf != nil && toks > 0 {
+				logf("mind %s: skip parking small context %s from slot %d (%d < %d tokens)", mind, oldKey, chosen, toks, minParkTokens)
+			}
+		} else {
+			oldFile := parkFileName(oldKey)
+			if full, ok := confineSlotPath(slotsDir, oldFile); ok {
+				n, err := callFn(baseURL, "save", oldFile, chosen)
+				if err == nil && n >= minParkTokens {
+					var sz int64
+					if st, serr := os.Lstat(full); serr == nil && st.Mode().IsRegular() {
+						sz = st.Size()
+					}
+					nowSave := time.Now()
+					_ = os.Chtimes(full, nowSave, nowSave)
+					pk.mu.Lock()
+					pk.parked[oldKey] = &parkedEntry{
+						Key:     oldKey,
+						File:    oldFile,
+						Tokens:  n,
+						Bytes:   sz,
+						LastUse: nowSave,
+					}
+					pk.evictLocked()
+					pk.saveIndexLocked()
+					pk.mu.Unlock()
+					didParkOld = true
+					if logf != nil {
+						logf("mind %s: parked context %s from slot %d (%d tokens, %.1f MiB)", mind, oldKey, chosen, n, float64(sz)/(1<<20))
+					}
+				} else {
+					safeRemoveSlotFile(slotsDir, oldFile)
 				}
-				nowSave := time.Now()
-				_ = os.Chtimes(full, nowSave, nowSave)
-				pk.mu.Lock()
-				pk.parked[oldKey] = &parkedEntry{
-					Key:     oldKey,
-					File:    oldFile,
-					Tokens:  n,
-					Bytes:   sz,
-					LastUse: nowSave,
-				}
-				pk.evictLocked()
-				pk.saveIndexLocked()
-				pk.mu.Unlock()
-				didParkOld = true
-				if logf != nil {
-					logf("mind %s: parked context %s from slot %d (%d tokens, %.1f MiB)", mind, oldKey, chosen, n, float64(sz)/(1<<20))
-				}
-			} else {
-				safeRemoveSlotFile(slotsDir, oldFile)
 			}
 		}
 	}

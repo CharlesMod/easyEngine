@@ -219,3 +219,67 @@ func TestMindParkSeedForkOnRestoreAndPreload(t *testing.T) {
 		t.Fatalf("second preload = %+v, want vram_hit on slot %d", resHit, resPre.Slot)
 	}
 }
+
+func TestMindParkSkipsSmallContextBeforeDiskSave(t *testing.T) {
+	dir := t.TempDir()
+	m := Mind{
+		Name:  "molerat-0",
+		Path:  "/models/baby-molerat.gguf",
+		Port:  40556,
+		Shape: fit.CardsShape{Shape: fit.Shape{Slots: 1, KVType: "q4_0", CtxPerSlot: 94208}},
+	}
+	pk := newMindPark(m, dir, 64<<20)
+
+	var actions []string
+	curTokens := 1702
+	pk.slotTokens = func(string, int) (int, bool) { return curTokens, true }
+	pk.slotCall = func(url, action, file string, slot int) (int, error) {
+		actions = append(actions, action+":"+file)
+		if action == "save" {
+			if err := os.WriteFile(filepath.Join(dir, file), make([]byte, 1024), 0o600); err != nil {
+				return 0, err
+			}
+			return curTokens, nil
+		}
+		return curTokens, nil
+	}
+
+	// 1. Seed slot 0 with session-a (1702 tokens < minParkTokens=4096).
+	sl, st, rel := pk.prepare(context.Background(), "session-a", "", -1, 1, nil, "molerat-0")
+	if sl != 0 || st != "cold" {
+		t.Fatalf("session-a: slot=%d state=%q", sl, st)
+	}
+	rel()
+
+	// 2. Displacing with session-b MUST NOT call action=save (0 disk I/O)!
+	sl, st, rel = pk.prepare(context.Background(), "session-b", "", -1, 1, nil, "molerat-0")
+	if sl != 0 || st != "cold" {
+		t.Fatalf("session-b: slot=%d state=%q", sl, st)
+	}
+	rel()
+	if len(actions) != 0 {
+		t.Fatalf("expected 0 save calls for 1702-token slot (< %d), got %v", minParkTokens, actions)
+	}
+
+	// 3. parkIdleSlots must also skip small contexts without calling action=save.
+	parked, _ := pk.parkIdleSlots(false, nil, "molerat-0")
+	if parked != 0 || len(actions) != 0 {
+		t.Fatalf("parkIdleSlots should skip < %d tokens, got parked=%d actions=%v", minParkTokens, parked, actions)
+	}
+
+	// 4. Explicit immutable saveSeed still honors minSeedTokens (512) for 1702-token Band-1 seeds.
+	if n, err := pk.saveSeed("seed:band1", 0, nil, "molerat-0"); err != nil || n != 1702 {
+		t.Fatalf("saveSeed(1702) = (%d, %v), want (1702, nil)", n, err)
+	}
+	if len(actions) != 1 {
+		t.Fatalf("expected 1 save call for immutable seed, got %v", actions)
+	}
+
+	// 5. Once a session grows >= minParkTokens (8192), displacing it DOES park to disk.
+	curTokens = 8192
+	sl, _, rel = pk.prepare(context.Background(), "session-c", "", -1, 1, nil, "molerat-0")
+	rel()
+	if sl != 0 || len(actions) != 2 {
+		t.Fatalf("expected 8192-token session-b to be parked on displacement, got slot=%d actions=%v", sl, actions)
+	}
+}
